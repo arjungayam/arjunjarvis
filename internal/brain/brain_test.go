@@ -240,3 +240,20 @@ func TestHistoryKeepsPreviousFrameForPutItBack(t *testing.T) {
 		t.Errorf("previous frame missing from history:\n%s", sys)
 	}
 }
+
+// A malformed schema would make every API request fail with a 400.
+func TestToolSchemasAreValidJSON(t *testing.T) {
+	seen := map[string]bool{}
+	for _, tool := range brain.Tools {
+		var s struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(tool.InputSchema, &s); err != nil || s.Type != "object" {
+			t.Errorf("%s: invalid input_schema: %v", tool.Name, err)
+		}
+		if seen[tool.Name] {
+			t.Errorf("duplicate tool %s", tool.Name)
+		}
+		seen[tool.Name] = true
+	}
+}

@@ -7,6 +7,8 @@ An always-on voice assistant for macOS, written in Go.
 > "Now make it full screen." *(no wake word needed in the 6 second follow-up window)*
 > "Put it back."
 > "Jarvis, turn it down a bit and skip this song."
+> "Put Hacker News and The Verge side by side on the left monitor."
+> "Go to my YouTube tab." / "Close this tab."
 
 Speech is transcribed locally by whisper.cpp. Claude decides what to do using tool calling. Hammerspoon carries it out.
 
@@ -62,7 +64,8 @@ make run                       # voice mode with menu bar icon
 
 | What | Where | Why |
 |---|---|---|
-| Hammerspoon → **Accessibility** | System Settings → Privacy & Security → Accessibility | Moving and resizing other apps' windows |
+| Hammerspoon → **Accessibility** | System Settings → Privacy & Security → Accessibility | Moving and resizing other apps' windows. **Restart Hammerspoon after granting it**: until then it can move windows but `list_windows` silently misses some |
+| Hammerspoon → **Automation** (per browser) | Prompted the first time you list or switch tabs | Reading tab titles and URLs via AppleScript |
 | Your terminal (Terminal, iTerm, Ghostty, …) → **Microphone** | Prompted on first `make run`, or Privacy & Security → Microphone | Mic capture. If you've denied it, Jarvis logs "still waiting for the microphone" and still shuts down cleanly on Ctrl+C |
 
 ### Configuration (`.env`)
@@ -170,12 +173,16 @@ curl -s localhost:8765 -H "X-Jarvis-Token: $(cat ~/.jarvis_token)" \
 | `list_windows` | `app?` |
 | `open_app` | `name`, `screen?`, `position?` |
 | `move_window` | `app?`, `title?`, `screen?`, `position?`, `frame?` (absolute, for restoring) |
-| `open_url` | `url`, `bundle_id?` |
+| `open_url` | `url`, `browser?`, `new_window?`, `screen?`, `position?` (with no placement it opens as a new tab) |
+| `browser_tab` | `command`: `new` \| `close` \| `next` \| `previous` \| `goto` (+`index`) \| `last` \| `reopen` \| `reload` \| `back` \| `forward`; `url?`, `browser?` |
+| `list_tabs` / `switch_tab` | `browser?` / `query` (part of the title or URL); Chrome-family browsers and Safari |
 | `focus_app` / `hide_app` / `quit_app` | `name` |
 | `set_volume` | `level` (0–100) or `delta` |
 | `media` | `command`: `playpause` \| `next` \| `previous` \| `mute` |
 
 Positions: `full`, `fullscreen`, `minimize`, `center`, `left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, `left_third`, `center_third`, `right_third`, `left_two_thirds`, `right_two_thirds`.
+
+Tab commands use each browser's own keyboard shortcuts, so they work in any browser without extra permissions. Listing and switching tabs by name uses JavaScript for Automation (JXA). `open_url` with `new_window` launches Chromium browsers with `--new-window` and places whichever window appears that wasn't there before. These jobs run through a queue: "open A on the left, B on the right" arrives as two back-to-back requests, and if both waited for "a new window" at the same time, both would claim A. That happened in testing.
 
 `open_app` returns as soon as the app launches. It then polls for the window (up to 10 seconds) and places it when it appears. Hammerspoon garbage-collects timers that nothing references, which silently cancels them, so every pending timer is kept in `M.pending` until it fires. Windows in native fullscreen are taken out of fullscreen first, and the move is delayed until that animation finishes.
 

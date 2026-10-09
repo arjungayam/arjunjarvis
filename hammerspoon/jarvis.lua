@@ -290,7 +290,20 @@ local function appWindow(app, title)
     end
     return nil
   end
-  return app:focusedWindow() or app:mainWindow() or wins[1]
+  -- Prefer real content windows over pickers/launchers (Chrome's "Who's
+  -- using Chrome?" profile picker is a standard window too).
+  local function usable(w)
+    if not w or not w:isStandard() then return false end
+    local t = (w:title() or ""):lower()
+    return not t:find("who's using", 1, true) and not t:find("who’s using", 1, true)
+  end
+  for _, w in ipairs({ app:focusedWindow(), app:mainWindow() }) do
+    if usable(w) then return w end
+  end
+  for _, w in ipairs(wins) do
+    if usable(w) then return w end
+  end
+  return wins[1]
 end
 
 local function requireApp(name)
@@ -384,18 +397,229 @@ function actions.move_window(args)
   return { moved = windowInfo(win), previous = previous }
 end
 
+---------------------------------------------------------------------------
+-- Browsers
+---------------------------------------------------------------------------
+
+-- family: "chromium" browsers accept --new-window and share Chrome's
+-- AppleScript dictionary; "safari" has its own; others get keystrokes only.
+local BROWSERS = {
+  { keys = { "chrome", "google chrome" }, name = "Google Chrome", bundle = "com.google.Chrome", family = "chromium" },
+  { keys = { "brave" }, name = "Brave Browser", bundle = "com.brave.Browser", family = "chromium" },
+  { keys = { "edge", "microsoft edge" }, name = "Microsoft Edge", bundle = "com.microsoft.edgemac", family = "chromium" },
+  { keys = { "arc" }, name = "Arc", bundle = "company.thebrowser.Browser", family = "chromium" },
+  { keys = { "safari" }, name = "Safari", bundle = "com.apple.Safari", family = "safari" },
+  { keys = { "firefox" }, name = "Firefox", bundle = "org.mozilla.firefox", family = "other" },
+}
+
+-- Resolve a browser by name, bundle id, or (when nil) the frontmost browser,
+-- falling back to the system default browser.
+local function resolveBrowser(spec)
+  if spec and spec ~= "" then
+    local key = spec:lower()
+    for _, b in ipairs(BROWSERS) do
+      if key == b.bundle:lower() or key == b.name:lower() then return b end
+      for _, k in ipairs(b.keys) do if key:find(k, 1, true) then return b end end
+    end
+    error("unknown browser: " .. spec)
+  end
+  local front = hs.application.frontmostApplication()
+  if front then
+    for _, b in ipairs(BROWSERS) do if front:bundleID() == b.bundle then return b end end
+  end
+  local default = hs.urlevent.getDefaultHandler("https")
+  for _, b in ipairs(BROWSERS) do if default and default:lower() == b.bundle:lower() then return b end end
+  return BROWSERS[1]
+end
+
+local function normalizeURL(url)
+  if not url:find("^%a[%w+.-]*:") then url = "https://" .. url end
+  return url
+end
+
+local function windowIDs(app)
+  local ids = {}
+  if app then for _, w in ipairs(app:allWindows()) do ids[w:id()] = true end end
+  return ids
+end
+
+local pumpOpenQueue -- defined below; forward-declared for open_url
+
+local function jsString(v) return hs.json.encode({ v }):sub(2, -2) end
+
+local function runJXA(src)
+  local ok, result, raw = hs.osascript.javascript(src)
+  if not ok then
+    local msg = type(raw) == "table" and (raw.NSLocalizedFailureReason or raw.OSAScriptErrorMessageKey or hs.inspect(raw)) or tostring(raw)
+    if tostring(msg):find("-1743", 1, true) or tostring(msg):lower():find("not allowed", 1, true) then
+      msg = "Hammerspoon is not allowed to control the browser; allow it in System Settings > Privacy & Security > Automation"
+    end
+    error(msg)
+  end
+  return result
+end
+
+M.openQueue = {}
+M.openBusy = false
+
+local function launchWindow(b, url)
+  if b.family == "chromium" then
+    hs.task.new("/usr/bin/open", nil, { "-na", b.name, "--args", "--new-window", url }):start()
+  elseif b.family == "safari" then
+    runJXA("const s = Application('Safari'); s.activate(); s.Document({url: " .. jsString(url) .. "}).make();")
+  else
+    hs.application.launchOrFocusByBundleID(b.bundle)
+    after(0.5, function()
+      hs.eventtap.keyStroke({ "cmd" }, "n")
+      after(0.3, function()
+        hs.eventtap.keyStroke({ "cmd" }, "l")
+        hs.eventtap.keyStrokes(url)
+        hs.eventtap.keyStroke({}, "return")
+      end)
+    end)
+  end
+end
+
+pumpOpenQueue = function()
+  if M.openBusy or #M.openQueue == 0 then return end
+  M.openBusy = true
+  local job = table.remove(M.openQueue, 1)
+  local before = windowIDs(findApp(job.browser.name))
+  local ok, err = pcall(launchWindow, job.browser, job.url)
+  if not ok then
+    M.log.e("open_url launch failed: " .. tostring(err))
+    M.openBusy = false
+    return pumpOpenQueue()
+  end
+
+  local win
+  waitFor(function()
+    local app = findApp(job.browser.name)
+    if not app then return false end
+    for _, w in ipairs(app:allWindows()) do
+      if w:isStandard() and not before[w:id()] then win = w; return true end
+    end
+    return false
+  end, 0.1, 10, function(found)
+    if not found then
+      M.log.w("open_url: no new window for " .. job.url)
+    elseif job.screen or job.position then
+      local placed, perr = pcall(place, win, job.screen, job.position or "full")
+      if not placed then M.log.e("open_url place failed: " .. tostring(perr)) end
+    end
+    M.openBusy = false
+    pumpOpenQueue()
+  end)
+end
+
 function actions.open_url(args)
   if not args.url or args.url == "" then error("open_url needs a url") end
-  local url = args.url
-  if not url:find("^%a[%w+.-]*:") then url = "https://" .. url end
-  local ok
-  if args.bundle_id and args.bundle_id ~= "" then
-    ok = hs.urlevent.openURLWithBundle(url, args.bundle_id)
-  else
-    ok = hs.urlevent.openURL(url)
+  local url = normalizeURL(args.url)
+  local b = resolveBrowser(args.browser or args.bundle_id)
+  local screen = resolveScreen(args.screen)
+  local position = args.position
+  local wantsWindow = args.new_window or screen ~= nil or position ~= nil
+
+  if not wantsWindow then
+    -- Default: a new tab in the browser's current window.
+    if not hs.urlevent.openURLWithBundle(url, b.bundle) then error("could not open " .. url) end
+    return { opened = url, browser = b.name, in_new_tab = true }
   end
-  if not ok then error("could not open " .. url) end
-  return { opened = url }
+
+  -- Open in a NEW window so it can be placed independently (e.g. two sites
+  -- side by side). Jobs are queued: "open A left, open B right" arrives as
+  -- two back-to-back requests, and if both waited for "a new window" at the
+  -- same time they could both claim A. One at a time, each job snapshots the
+  -- existing windows, launches, claims the first new window, places it, and
+  -- only then starts the next job.
+  table.insert(M.openQueue, { browser = b, url = url, screen = screen, position = position })
+  local queued = #M.openQueue - 1 + (M.openBusy and 1 or 0)
+  pumpOpenQueue()
+  return { opened = url, browser = b.name, in_new_window = true,
+           placing = (screen ~= nil or position ~= nil), queued_behind = queued }
+end
+
+-- Tab commands via the browser's own keyboard shortcuts, so they work in any
+-- browser without extra permissions.
+local TAB_KEYS = {
+  new = { { "cmd" }, "t" },
+  close = { { "cmd" }, "w" },
+  next = { { "ctrl" }, "tab" },
+  previous = { { "ctrl", "shift" }, "tab" },
+  reopen = { { "cmd", "shift" }, "t" },
+  reload = { { "cmd" }, "r" },
+  back = { { "cmd" }, "[" },
+  forward = { { "cmd" }, "]" },
+  last = { { "cmd" }, "9" },
+}
+
+function actions.browser_tab(args)
+  local b = resolveBrowser(args.browser)
+  local cmd = tostring(args.command or ""):lower()
+  local app = findApp(b.name)
+  if not app then error(b.name .. " is not running") end
+  app:activate(true)
+  hs.timer.usleep(150000) -- let activation land before sending keys
+
+  if cmd == "goto" then
+    local n = tonumber(args.index)
+    if not n or n < 1 or n > 8 then error("goto needs index 1-8 (use command last for the last tab)") end
+    hs.eventtap.keyStroke({ "cmd" }, tostring(math.floor(n)))
+  elseif TAB_KEYS[cmd] then
+    hs.eventtap.keyStroke(TAB_KEYS[cmd][1], TAB_KEYS[cmd][2])
+    if cmd == "new" and args.url and args.url ~= "" then
+      hs.timer.usleep(150000)
+      hs.eventtap.keyStrokes(normalizeURL(args.url))
+      hs.eventtap.keyStroke({}, "return")
+    end
+  else
+    error("browser_tab command must be one of: new, close, next, previous, goto, last, reopen, reload, back, forward")
+  end
+  return { browser = b.name, command = cmd }
+end
+
+local JXA_TABS = {
+  chromium = [[
+    const app = Application(%s); const out = [];
+    app.windows().forEach((w, wi) => { const active = w.activeTabIndex();
+      w.tabs().forEach((t, ti) => out.push({window: wi + 1, tab: ti + 1, title: t.title(), url: t.url(), active: active === ti + 1})); });
+    JSON.stringify(out);]],
+  safari = [[
+    const app = Application(%s); const out = [];
+    app.windows().forEach((w, wi) => { let cur = null; try { cur = w.currentTab().index(); } catch (e) {}
+      w.tabs().forEach((t, ti) => out.push({window: wi + 1, tab: ti + 1, title: t.name(), url: t.url(), active: cur === ti + 1})); });
+    JSON.stringify(out);]],
+}
+
+function actions.list_tabs(args)
+  local b = resolveBrowser(args.browser)
+  if not JXA_TABS[b.family] then error("listing tabs is not supported for " .. b.name) end
+  if not findApp(b.name) then return {} end
+  local raw = runJXA(string.format(JXA_TABS[b.family], jsString(b.name)))
+  local tabs = hs.json.decode(raw) or {}
+  for _, t in ipairs(tabs) do
+    if #t.title > 80 then t.title = t.title:sub(1, 77) .. "..." end
+    if #t.url > 120 then t.url = t.url:sub(1, 117) .. "..." end
+  end
+  return tabs
+end
+
+function actions.switch_tab(args)
+  local b = resolveBrowser(args.browser)
+  local query = tostring(args.query or ""):lower()
+  if query == "" then error("switch_tab needs a query (part of the tab title or URL)") end
+  local tabs = actions.list_tabs({ browser = b.name })
+  for _, t in ipairs(tabs) do
+    if t.title:lower():find(query, 1, true) or t.url:lower():find(query, 1, true) then
+      local setActive = b.family == "safari"
+        and "w.currentTab = w.tabs[%d];"
+        or "w.activeTabIndex = %d;"
+      runJXA(string.format("const app = Application(%s); const w = app.windows[%d]; " .. setActive ..
+        " w.index = 1; app.activate();", jsString(b.name), t.window - 1, b.family == "safari" and t.tab - 1 or t.tab))
+      return { switched = t.title, url = t.url }
+    end
+  end
+  error("no tab matching: " .. query)
 end
 
 function actions.focus_app(args)

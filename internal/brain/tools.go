@@ -44,9 +44,37 @@ var Tools = []Tool{
 		}}`),
 	},
 	{
-		Name:        "open_url",
-		Description: "Open a URL in the default browser, or in a specific browser by bundle id (com.google.Chrome, com.apple.Safari, company.thebrowser.Browser for Arc).",
-		InputSchema: schema(`{"type":"object","properties":{"url":{"type":"string"},"bundle_id":{"type":"string"}},"required":["url"]}`),
+		Name: "open_url",
+		Description: "Open a URL. By default it opens as a new tab in the browser's current window. " +
+			"Set new_window (or give screen/position) to open it in its own window and place that window, " +
+			"which is how to put two websites side by side.",
+		InputSchema: schema(`{"type":"object","properties":{
+			"url":{"type":"string"},
+			"browser":{"type":"string","description":"chrome, safari, arc, brave, edge or firefox; omit for the frontmost or default browser"},
+			"new_window":{"type":"boolean","description":"Open in a separate window instead of a tab"},
+			"screen":{"type":"string","description":` + quote(screenDesc) + `},
+			"position":{"type":"string","description":` + quote(positionDesc) + `}
+		},"required":["url"]}`),
+	},
+	{
+		Name:        "browser_tab",
+		Description: "Control tabs in a browser with its keyboard shortcuts: new (optionally with url), close, next, previous, goto (index 1-8), last, reopen (last closed tab), reload, back, forward.",
+		InputSchema: schema(`{"type":"object","properties":{
+			"command":{"type":"string","enum":["new","close","next","previous","goto","last","reopen","reload","back","forward"]},
+			"index":{"type":"integer","minimum":1,"maximum":8,"description":"Tab number for goto"},
+			"url":{"type":"string","description":"For new: URL to load in the new tab"},
+			"browser":{"type":"string","description":"omit for the frontmost or default browser"}
+		},"required":["command"]}`),
+	},
+	{
+		Name:        "list_tabs",
+		Description: "List open tabs (window, tab number, title, url, active) in Chrome-family browsers or Safari.",
+		InputSchema: schema(`{"type":"object","properties":{"browser":{"type":"string"}}}`),
+	},
+	{
+		Name:        "switch_tab",
+		Description: "Bring the tab whose title or URL contains query to the front (Chrome-family or Safari).",
+		InputSchema: schema(`{"type":"object","properties":{"query":{"type":"string","description":"e.g. youtube, gmail, a page title word"},"browser":{"type":"string"}},"required":["query"]}`),
 	},
 	{
 		Name:        "focus_app",
