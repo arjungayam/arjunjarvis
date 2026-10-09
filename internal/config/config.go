@@ -22,9 +22,10 @@ type Config struct {
 
 	Voice string // JARVIS_VOICE, a `say -v` voice name
 
-	WhisperBin   string // WHISPER_SERVER_BIN, path to whisper.cpp's whisper-server
-	WhisperModel string // WHISPER_MODEL, path to a ggml model file
-	WhisperPort  int    // WHISPER_PORT
+	WhisperBin    string // WHISPER_SERVER_BIN, path to whisper.cpp's whisper-server
+	WhisperModel  string // WHISPER_MODEL, path to a ggml model file
+	WhisperPort   int    // WHISPER_PORT
+	WhisperPrompt string // WHISPER_PROMPT, optional initial prompt (off by default: it made whisper drop the wake word)
 
 	BridgeURL string // JARVIS_BRIDGE_URL, the Hammerspoon bridge
 	TokenPath string // JARVIS_TOKEN_PATH
@@ -64,14 +65,15 @@ func Load(envFile string) (Config, error) {
 
 	home, _ := os.UserHomeDir()
 	c := Config{
-		APIKey:       get("ANTHROPIC_API_KEY", ""),
-		APIBase:      strings.TrimRight(get("ANTHROPIC_BASE_URL", DefaultAPIBase), "/"),
-		Model:        get("JARVIS_MODEL", DefaultModel),
-		Voice:        get("JARVIS_VOICE", DefaultVoice),
-		WhisperBin:   expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
-		WhisperModel: expandHome(get("WHISPER_MODEL", ""), home),
-		BridgeURL:    get("JARVIS_BRIDGE_URL", "http://127.0.0.1:8765"),
-		TokenPath:    expandHome(get("JARVIS_TOKEN_PATH", filepath.Join(home, ".jarvis_token")), home),
+		APIKey:        get("ANTHROPIC_API_KEY", ""),
+		APIBase:       strings.TrimRight(get("ANTHROPIC_BASE_URL", DefaultAPIBase), "/"),
+		Model:         get("JARVIS_MODEL", DefaultModel),
+		Voice:         get("JARVIS_VOICE", DefaultVoice),
+		WhisperBin:    expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
+		WhisperModel:  expandHome(get("WHISPER_MODEL", ""), home),
+		WhisperPrompt: get("WHISPER_PROMPT", ""),
+		BridgeURL:     get("JARVIS_BRIDGE_URL", "http://127.0.0.1:8765"),
+		TokenPath:     expandHome(get("JARVIS_TOKEN_PATH", filepath.Join(home, ".jarvis_token")), home),
 	}
 
 	var err error

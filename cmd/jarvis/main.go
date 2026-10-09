@@ -15,13 +15,18 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/arjunrebel/arjunjarvis/internal/assistant"
+	"github.com/arjunrebel/arjunjarvis/internal/audio"
 	"github.com/arjunrebel/arjunjarvis/internal/brain"
 	"github.com/arjunrebel/arjunjarvis/internal/bridge"
 	"github.com/arjunrebel/arjunjarvis/internal/config"
 	"github.com/arjunrebel/arjunjarvis/internal/speech"
 	"github.com/arjunrebel/arjunjarvis/internal/state"
+	"github.com/arjunrebel/arjunjarvis/internal/stt"
 )
 
 func main() {
@@ -67,17 +72,69 @@ func run(textMode bool, envFile string, mute bool, log *slog.Logger) error {
 	b := brain.New(brain.NewClaude(cfg.APIBase, cfg.APIKey), bridge.New(cfg.BridgeURL, token), cfg.Model)
 	b.Log = log
 	store := state.New(state.Snapshot{WakeWord: true, VoiceReplies: !mute})
+	vadCfg := audio.DefaultVADConfig()
 	asst := &assistant.Assistant{
-		Brain:   b,
-		Speaker: speech.Say{Voice: cfg.Voice},
-		State:   store,
-		Log:     log,
+		Brain:      b,
+		Speaker:    speech.Say{Voice: cfg.Voice},
+		State:      store,
+		Log:        log,
+		SampleRate: vadCfg.SampleRate,
+		FollowUp:   cfg.FollowUp,
+		EchoGuard:  250 * time.Millisecond,
 	}
 
 	if textMode {
 		return runText(ctx, asst, cfg)
 	}
-	return errors.New("voice mode is not built yet; use -text")
+	return runVoice(ctx, asst, cfg, vadCfg, log)
+}
+
+// runVoice starts whisper-server and the three pipeline goroutines (see
+// internal/assistant/voice.go for the design). errgroup ties their lifetimes
+// together: if any returns an error, gctx is cancelled and the rest unwind.
+func runVoice(ctx context.Context, a *assistant.Assistant, cfg config.Config, vadCfg audio.VADConfig, log *slog.Logger) error {
+	whisper, err := stt.Start(ctx, stt.ServerConfig{
+		Bin: cfg.WhisperBin, Model: cfg.WhisperModel, Port: cfg.WhisperPort, Prompt: cfg.WhisperPrompt,
+	}, log)
+	if err != nil {
+		return err
+	}
+	// Runs on every exit path: normal return, error, Ctrl+C.
+	defer whisper.Stop()
+	a.STT = stt.NewClient(whisper.URL)
+
+	g, gctx := errgroup.WithContext(ctx)
+	frames := make(chan []int16, 64) // ~2s of 30ms frames
+	utterances := make(chan []int16)
+	mic := &audio.Mic{
+		SampleRate: vadCfg.SampleRate,
+		FrameSize:  vadCfg.FrameSize,
+		OnSlowOpen: func() {
+			log.Warn("still waiting for the microphone; grant your terminal Microphone access in System Settings > Privacy & Security")
+		},
+	}
+
+	g.Go(func() error { return mic.Run(gctx, frames) })
+	g.Go(func() error { return a.Segment(gctx, frames, audio.NewVAD(vadCfg), utterances) })
+	g.Go(func() error { return a.Run(gctx, utterances) })
+	g.Go(func() error {
+		select {
+		case <-whisper.Exited():
+			return errors.New("whisper-server exited unexpectedly")
+		case <-gctx.Done():
+			return nil
+		}
+	})
+
+	log.Info("listening; say \"Jarvis, ...\"", "model", cfg.Model, "voice", cfg.Voice)
+	err = g.Wait()
+	if d := mic.Dropped(); d > 0 {
+		log.Warn("dropped mic frames", "count", d)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	return err
 }
 
 // runText is a REPL for testing the brain without a microphone. Reading stdin

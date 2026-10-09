@@ -21,6 +21,11 @@ type Speaker interface {
 	Say(ctx context.Context, text string) error
 }
 
+// Transcriber turns WAV audio into text (implemented by *stt.Client).
+type Transcriber interface {
+	Transcribe(ctx context.Context, wav []byte) (string, error)
+}
+
 // Assistant is driven by exactly one goroutine at a time (the voice loop or
 // the text REPL). That single consumer is the concurrency guarantee that
 // commands never interleave: "open Chrome" finishes, including speaking,
@@ -28,8 +33,18 @@ type Speaker interface {
 type Assistant struct {
 	Brain   Brain
 	Speaker Speaker
+	STT     Transcriber
 	State   *state.Store
 	Log     *slog.Logger
+
+	SampleRate int
+	FollowUp   time.Duration    // after a reply, accept commands without the wake word
+	EchoGuard  time.Duration    // keep the mic closed this long after speaking
+	Now        func() time.Time // injectable clock for tests
+
+	// followUntil is read and written only by the consumer goroutine
+	// (Run / HandleTranscript), so it needs no lock.
+	followUntil time.Time
 }
 
 // Command runs one already-gated command: thinking -> speaking -> listening.
@@ -66,6 +81,6 @@ func (a *Assistant) speak(ctx context.Context, text string) {
 	// before the mic opens again.
 	select {
 	case <-ctx.Done():
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(a.EchoGuard):
 	}
 }
