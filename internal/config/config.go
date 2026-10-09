@@ -1,0 +1,140 @@
+// Package config loads Jarvis settings from the environment and an optional
+// .env file. Real environment variables always win over the file.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config is everything Jarvis needs at runtime.
+type Config struct {
+	APIKey  string // ANTHROPIC_API_KEY
+	APIBase string // ANTHROPIC_BASE_URL, default https://api.anthropic.com
+	Model   string // JARVIS_MODEL
+
+	Voice string // JARVIS_VOICE, a `say -v` voice name
+
+	WhisperBin   string // WHISPER_SERVER_BIN, path to whisper.cpp's whisper-server
+	WhisperModel string // WHISPER_MODEL, path to a ggml model file
+	WhisperPort  int    // WHISPER_PORT
+
+	BridgeURL string // JARVIS_BRIDGE_URL, the Hammerspoon bridge
+	TokenPath string // JARVIS_TOKEN_PATH
+
+	FollowUp time.Duration // JARVIS_FOLLOWUP, window after a reply where no wake word is needed
+}
+
+// Defaults.
+const (
+	DefaultModel   = "claude-haiku-4-5-20251001"
+	DefaultVoice   = "Daniel" // en_GB
+	DefaultAPIBase = "https://api.anthropic.com"
+)
+
+// Load reads envFile (if it exists) into a map, overlays the process
+// environment, and returns a Config with defaults filled in.
+func Load(envFile string) (Config, error) {
+	vals := map[string]string{}
+	if envFile != "" {
+		fileVals, err := ParseEnvFile(envFile)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return Config{}, err
+		}
+		for k, v := range fileVals {
+			vals[k] = v
+		}
+	}
+	get := func(key, def string) string {
+		if v, ok := os.LookupEnv(key); ok && v != "" {
+			return v
+		}
+		if v := vals[key]; v != "" {
+			return v
+		}
+		return def
+	}
+
+	home, _ := os.UserHomeDir()
+	c := Config{
+		APIKey:       get("ANTHROPIC_API_KEY", ""),
+		APIBase:      strings.TrimRight(get("ANTHROPIC_BASE_URL", DefaultAPIBase), "/"),
+		Model:        get("JARVIS_MODEL", DefaultModel),
+		Voice:        get("JARVIS_VOICE", DefaultVoice),
+		WhisperBin:   expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
+		WhisperModel: expandHome(get("WHISPER_MODEL", ""), home),
+		BridgeURL:    get("JARVIS_BRIDGE_URL", "http://127.0.0.1:8765"),
+		TokenPath:    expandHome(get("JARVIS_TOKEN_PATH", filepath.Join(home, ".jarvis_token")), home),
+	}
+
+	var err error
+	if c.WhisperPort, err = strconv.Atoi(get("WHISPER_PORT", "8178")); err != nil {
+		return Config{}, fmt.Errorf("WHISPER_PORT: %w", err)
+	}
+	if c.FollowUp, err = time.ParseDuration(get("JARVIS_FOLLOWUP", "6s")); err != nil {
+		return Config{}, fmt.Errorf("JARVIS_FOLLOWUP: %w", err)
+	}
+	return c, nil
+}
+
+// ReadToken returns the bridge token with surrounding whitespace removed.
+func (c Config) ReadToken() (string, error) {
+	b, err := os.ReadFile(c.TokenPath)
+	if err != nil {
+		return "", fmt.Errorf("read bridge token: %w (run scripts/install-hammerspoon.sh)", err)
+	}
+	t := strings.TrimSpace(string(b))
+	if t == "" {
+		return "", fmt.Errorf("bridge token %s is empty", c.TokenPath)
+	}
+	return t, nil
+}
+
+// ParseEnvFile parses KEY=VALUE lines. It supports comments, blank lines,
+// an optional `export ` prefix, and single or double quoted values.
+func ParseEnvFile(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	out := map[string]string{}
+	sc := bufio.NewScanner(f)
+	for n := 1; sc.Scan(); n++ {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("%s:%d: expected KEY=VALUE", path, n)
+		}
+		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
+		if len(val) >= 2 && (val[0] == '"' || val[0] == '\'') && val[len(val)-1] == val[0] {
+			val = val[1 : len(val)-1]
+		} else if i := strings.Index(val, " #"); i >= 0 {
+			val = strings.TrimSpace(val[:i]) // trailing comment on an unquoted value
+		}
+		out[key] = val
+	}
+	return out, sc.Err()
+}
+
+func expandHome(p, home string) string {
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
