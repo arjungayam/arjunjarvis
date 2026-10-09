@@ -8,7 +8,8 @@ url="http://127.0.0.1:8765/"
 token="$(cat "$HOME/.jarvis_token")"
 
 call() {
-  local action="$1" args="${2:-{\}}"
+  local action="$1" args="${2:-}"
+  [ -z "$args" ] && args="{}"
   printf '\n\033[1m%s\033[0m %s\n' "$action" "$args"
   curl -sS -X POST "$url" -H "X-Jarvis-Token: $token" -H 'Content-Type: application/json' \
     -d "{\"action\":\"$action\",\"args\":$args}"
