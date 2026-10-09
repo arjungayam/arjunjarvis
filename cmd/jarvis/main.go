@@ -27,6 +27,7 @@ import (
 	"github.com/arjunrebel/arjunjarvis/internal/speech"
 	"github.com/arjunrebel/arjunjarvis/internal/state"
 	"github.com/arjunrebel/arjunjarvis/internal/stt"
+	"github.com/arjunrebel/arjunjarvis/internal/tray"
 )
 
 func main() {
@@ -34,6 +35,7 @@ func main() {
 		textMode = flag.Bool("text", false, "type commands instead of speaking")
 		envFile  = flag.String("env", ".env", "path to .env file")
 		mute     = flag.Bool("mute", false, "don't speak replies")
+		noTray   = flag.Bool("notray", false, "voice mode without the menu bar icon")
 		verbose  = flag.Bool("v", false, "debug logging")
 	)
 	flag.Parse()
@@ -45,13 +47,13 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
-	if err := run(*textMode, *envFile, *mute, log); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(*textMode, *noTray, *envFile, *mute, log); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(textMode bool, envFile string, mute bool, log *slog.Logger) error {
+func run(textMode, noTray bool, envFile string, mute bool, log *slog.Logger) error {
 	cfg, err := config.Load(envFile)
 	if err != nil {
 		return err
@@ -68,6 +70,9 @@ func run(textMode bool, envFile string, mute bool, log *slog.Logger) error {
 	// (HTTP calls, `say`, the audio pipeline, whisper-server) hangs off it.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// A second cancel source for the menu bar's Quit item.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	b := brain.New(brain.NewClaude(cfg.APIBase, cfg.APIKey), bridge.New(cfg.BridgeURL, token), cfg.Model)
 	b.Log = log
@@ -86,7 +91,11 @@ func run(textMode bool, envFile string, mute bool, log *slog.Logger) error {
 	if textMode {
 		return runText(ctx, asst, cfg)
 	}
-	return runVoice(ctx, asst, cfg, vadCfg, log)
+	voice := func() error { return runVoice(ctx, asst, cfg, vadCfg, log) }
+	if noTray {
+		return voice()
+	}
+	return tray.Run(ctx, store, cancel, voice)
 }
 
 // runVoice starts whisper-server and the three pipeline goroutines (see
