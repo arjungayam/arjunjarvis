@@ -259,6 +259,6 @@ scripts/             installers
 
 ## Limitations and ideas
 
-- `say` can't be interrupted by voice ("Jarvis, stop") because the mic is closed while it speaks. That would need echo cancellation.
+- Replies can't be interrupted by voice ("hey, stop") because the mic is closed while it speaks. That would need echo cancellation.
 - The energy VAD can be fooled by music or a TV. Turn the wake word on (the default) in shared spaces.
 - Possible next steps: streaming responses so speech starts sooner, Silero VAD, a launchd agent to start Jarvis at login.
