@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/arjunrebel/arjunjarvis/internal/audio"
@@ -59,7 +60,11 @@ func (a *Assistant) Segment(ctx context.Context, frames <-chan []int16, vad *aud
 		ev := vad.Process(frame)
 		switch ev.Kind {
 		case audio.Calibrated:
-			a.Log.Info("mic calibrated", "threshold", int(ev.Threshold))
+			a.Log.Info("mic calibrated", "noise", fmt.Sprintf("%.1f", ev.Noise), "threshold", int(ev.Threshold))
+			if ev.Noise == 0 {
+				a.Log.Warn("the microphone is delivering pure silence; macOS is probably blocking it. " +
+					"Enable your terminal in System Settings > Privacy & Security > Microphone, then restart")
+			}
 		case audio.SpeechStart:
 			a.State.CompareAndSetMode(state.Listening, state.Hearing)
 		case audio.Discarded:

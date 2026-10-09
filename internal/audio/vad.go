@@ -52,6 +52,7 @@ type Event struct {
 	Kind      EventKind
 	Utterance []int16
 	Threshold float64
+	Noise     float64 // measured noise floor (Calibrated only); exactly 0 means the mic delivers silence
 }
 
 // VAD is an energy-based voice activity detector. It is a pure state machine
@@ -120,7 +121,7 @@ func (v *VAD) Process(frame []int16) Event {
 		if v.calibLeft == 0 {
 			v.noise = v.calibSum / float64(v.calibFrames)
 			v.updateThreshold()
-			return Event{Kind: Calibrated, Threshold: v.threshold}
+			return Event{Kind: Calibrated, Threshold: v.threshold, Noise: v.noise}
 		}
 		return Event{}
 	}

@@ -61,7 +61,7 @@ var Tools = []Tool{
 			"which is how to put two websites side by side.",
 		InputSchema: schema(`{"type":"object","properties":{
 			"url":{"type":"string"},
-			"browser":{"type":"string","description":"chrome, safari, arc, brave, edge or firefox; omit for the frontmost or default browser"},
+			"browser":{"type":"string","description":"Browser name (e.g. Comet, Chrome, Safari, Arc). Omit to use the user's browser"},
 			"new_window":{"type":"boolean","description":"Open in a separate window instead of a tab"},
 			"screen":{"type":"string","description":` + quote(screenDesc) + `},
 			"position":{"type":"string","description":` + quote(positionDesc) + `}
@@ -74,17 +74,17 @@ var Tools = []Tool{
 			"command":{"type":"string","enum":["new","close","next","previous","goto","last","reopen","reload","back","forward"]},
 			"index":{"type":"integer","minimum":1,"maximum":8,"description":"Tab number for goto"},
 			"url":{"type":"string","description":"For new: URL to load in the new tab"},
-			"browser":{"type":"string","description":"omit for the frontmost or default browser"}
+			"browser":{"type":"string","description":"Omit to use the user's browser"}
 		},"required":["command"]}`),
 	},
 	{
 		Name:        "list_tabs",
-		Description: "List open tabs (window, tab number, title, url, active) in Chrome-family browsers or Safari.",
+		Description: "List open tabs (window, tab number, title, url, active) in the browser (Chromium-based browsers such as Comet or Chrome, and Safari).",
 		InputSchema: schema(`{"type":"object","properties":{"browser":{"type":"string"}}}`),
 	},
 	{
 		Name:        "switch_tab",
-		Description: "Bring the tab whose title or URL contains query to the front (Chrome-family or Safari).",
+		Description: "Bring the tab whose title or URL contains query to the front (Chromium-based browsers such as Comet or Chrome, and Safari).",
 		InputSchema: schema(`{"type":"object","properties":{"query":{"type":"string","description":"e.g. youtube, gmail, a page title word"},"browser":{"type":"string"}},"required":["query"]}`),
 	},
 	{

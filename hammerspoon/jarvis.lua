@@ -408,9 +408,22 @@ local BROWSERS = {
   { keys = { "brave" }, name = "Brave Browser", bundle = "com.brave.Browser", family = "chromium" },
   { keys = { "edge", "microsoft edge" }, name = "Microsoft Edge", bundle = "com.microsoft.edgemac", family = "chromium" },
   { keys = { "arc" }, name = "Arc", bundle = "company.thebrowser.Browser", family = "chromium" },
+  { keys = { "comet", "perplexity" }, name = "Comet", bundle = "ai.perplexity.comet", family = "chromium" },
+  { keys = { "dia" }, name = "Dia", bundle = "company.thebrowser.dia", family = "chromium" },
+  { keys = { "vivaldi" }, name = "Vivaldi", bundle = "com.vivaldi.Vivaldi", family = "chromium" },
+  { keys = { "opera" }, name = "Opera", bundle = "com.operasoftware.Opera", family = "chromium" },
   { keys = { "safari" }, name = "Safari", bundle = "com.apple.Safari", family = "safari" },
   { keys = { "firefox" }, name = "Firefox", bundle = "org.mozilla.firefox", family = "other" },
 }
+
+-- The system default browser. One we don't know is still usable: URLs and
+-- keyboard shortcuts work in any browser, only tab listing needs a family.
+local function defaultBrowser()
+  local id = hs.urlevent.getDefaultHandler("https") or "com.apple.Safari"
+  for _, b in ipairs(BROWSERS) do if id:lower() == b.bundle:lower() then return b end end
+  local name = hs.application.nameForBundleID(id) or id
+  return { keys = { name:lower() }, name = name, bundle = id, family = "other" }
+end
 
 -- Resolve a browser by name, bundle id, or (when nil) the frontmost browser,
 -- falling back to the system default browser.
@@ -421,15 +434,21 @@ local function resolveBrowser(spec)
       if key == b.bundle:lower() or key == b.name:lower() then return b end
       for _, k in ipairs(b.keys) do if key:find(k, 1, true) then return b end end
     end
-    error("unknown browser: " .. spec)
+    local d = defaultBrowser()
+    if key == d.name:lower() or key == d.bundle:lower() then return d end
+    error("unknown browser: " .. spec .. " (default browser is " .. d.name .. ")")
   end
   local front = hs.application.frontmostApplication()
   if front then
     for _, b in ipairs(BROWSERS) do if front:bundleID() == b.bundle then return b end end
   end
-  local default = hs.urlevent.getDefaultHandler("https")
-  for _, b in ipairs(BROWSERS) do if default and default:lower() == b.bundle:lower() then return b end end
-  return BROWSERS[1]
+  return defaultBrowser()
+end
+
+-- Facts the assistant should always know, fetched with every command.
+function actions.system_info()
+  local front = hs.application.frontmostApplication()
+  return { default_browser = defaultBrowser().name, frontmost_app = front and front:name() or "" }
 end
 
 local function normalizeURL(url)

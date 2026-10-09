@@ -26,15 +26,25 @@ Rules:
 
 // buildSystemPrompt combines the static instructions with live context:
 // the current display layout, the front windows, and recent commands.
-func buildSystemPrompt(now time.Time, screens, windows json.RawMessage, history []Turn) string {
+func buildSystemPrompt(now time.Time, live liveContext, history []Turn) string {
 	var b strings.Builder
 	b.WriteString(basePrompt)
 	fmt.Fprintf(&b, "\n\nCurrent time: %s", now.Format("Mon Jan 2 15:04"))
 
-	b.WriteString("\n\nDisplays (numbered left to right):\n")
-	b.WriteString(describeScreens(screens))
+	var sys struct {
+		DefaultBrowser string `json:"default_browser"`
+		FrontmostApp   string `json:"frontmost_app"`
+	}
+	if json.Unmarshal(live.System, &sys) == nil && sys.DefaultBrowser != "" {
+		fmt.Fprintf(&b, "\n\nThe user's browser is %s. Use it for every website and tab request unless they name another browser. "+
+			"Speech recognition may mangle its name (e.g. %s heard as a similar word); treat near-misses as %s. "+
+			"Frontmost app: %s.", sys.DefaultBrowser, sys.DefaultBrowser, sys.DefaultBrowser, sys.FrontmostApp)
+	}
 
-	if w := describeWindows(windows, 12); w != "" {
+	b.WriteString("\n\nDisplays (numbered left to right):\n")
+	b.WriteString(describeScreens(live.Screens))
+
+	if w := describeWindows(live.Windows, 12); w != "" {
 		b.WriteString("\nVisible windows, front to back:\n")
 		b.WriteString(w)
 	}

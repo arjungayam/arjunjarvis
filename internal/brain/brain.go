@@ -56,12 +56,12 @@ func New(llm LLM, exec Executor, model string) *Brain {
 func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	turn := Turn{At: b.Now(), Command: command}
 
-	screens, windows := b.liveContext(ctx)
+	live := b.liveContext(ctx)
 
 	req := &Request{
 		Model:     b.Model,
 		MaxTokens: b.MaxTokens,
-		System:    buildSystemPrompt(turn.At, screens, windows, b.History.Recent()),
+		System:    buildSystemPrompt(turn.At, live, b.History.Recent()),
 		Tools:     Tools,
 		Messages: []Message{{
 			Role:    "user",
@@ -140,26 +140,37 @@ func replyText(input json.RawMessage) string {
 // readOnlyTools return information Claude must read before it can answer.
 var readOnlyTools = map[string]bool{"list_screens": true, "list_windows": true, "list_tabs": true}
 
-// liveContext fetches the display layout and window list concurrently; they
-// are independent bridge calls, so this costs one round trip instead of two.
-// Failures are not fatal: Claude can still answer, and will see the bridge
-// error itself if it tries a tool.
-func (b *Brain) liveContext(ctx context.Context) (screens, windows json.RawMessage) {
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
+// liveContext is the per-command snapshot of the desktop that goes into the
+// system prompt.
+type liveContext struct {
+	Screens, Windows, System json.RawMessage
+}
+
+// liveContext fetches the display layout, window list and system facts
+// concurrently. They are independent bridge calls, so this costs one round
+// trip instead of three. Each goroutine writes only its own field, and
+// wg.Wait makes those writes visible to the caller. Failures are not fatal:
+// Claude can still answer, and will see the bridge error if it tries a tool.
+func (b *Brain) liveContext(ctx context.Context) liveContext {
+	var (
+		lc liveContext
+		wg sync.WaitGroup
+	)
+	fetch := func(action string, dst *json.RawMessage) {
 		defer wg.Done()
-		var err error
-		if screens, err = b.Exec.Call(ctx, "list_screens", nil); err != nil {
-			b.Log.Warn("list_screens failed", "err", err)
+		out, err := b.Exec.Call(ctx, action, nil)
+		if err != nil {
+			b.Log.Warn(action+" failed", "err", err)
+			return
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		windows, _ = b.Exec.Call(ctx, "list_windows", nil)
-	}()
-	wg.Wait() // each goroutine writes only its own variable; Wait publishes both
-	return screens, windows
+		*dst = out
+	}
+	wg.Add(3)
+	go fetch("list_screens", &lc.Screens)
+	go fetch("list_windows", &lc.Windows)
+	go fetch("system_info", &lc.System)
+	wg.Wait()
+	return lc
 }
 
 func (b *Brain) runTool(ctx context.Context, blk Block, turn *Turn) Block {

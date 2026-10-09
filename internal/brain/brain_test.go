@@ -43,6 +43,8 @@ func (f *fakeHammerspoon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"ok":true,"result":[
 			{"index":1,"name":"DELL U2723QE","builtin":false,"primary":false,"frame":{"x":-2560,"y":0,"w":2560,"h":1415}},
 			{"index":2,"name":"Built-in Retina Display","builtin":true,"primary":true,"focused":true,"frame":{"x":0,"y":0,"w":1512,"h":944}}]}`)
+	case "system_info":
+		io.WriteString(w, `{"ok":true,"result":{"default_browser":"Comet","frontmost_app":"Slack"}}`)
 	case "list_windows":
 		io.WriteString(w, `{"ok":true,"result":[{"app":"Slack","title":"general","screen":2,"focused":true,"frame":{"x":0,"y":0,"w":1512,"h":944}}]}`)
 	case "open_app":
@@ -140,16 +142,16 @@ func TestToolLoop(t *testing.T) {
 		t.Errorf("reply = %q (markdown should be stripped)", reply)
 	}
 
-	// The bridge saw both context lookups (run concurrently, so in either
+	// The bridge saw the three context lookups (run concurrently, so in any
 	// order), then exactly the tool Claude chose.
 	got := hs.actions()
-	if len(got) != 3 {
+	if len(got) != 4 {
 		t.Fatalf("bridge calls = %q", got)
 	}
-	lookups := []string{got[0], got[1]}
+	lookups := []string{got[0], got[1], got[2]}
 	sort.Strings(lookups)
-	if lookups[0] != "list_screens {}" || lookups[1] != "list_windows {}" ||
-		got[2] != `open_app {"name":"Google Chrome","screen":"left"}` {
+	if strings.Join(lookups, "|") != "list_screens {}|list_windows {}|system_info {}" ||
+		got[3] != `open_app {"name":"Google Chrome","screen":"left"}` {
 		t.Errorf("bridge calls = %q", got)
 	}
 
@@ -163,6 +165,9 @@ func TestToolLoop(t *testing.T) {
 	if !strings.Contains(first.System, "1. DELL U2723QE (external)") ||
 		!strings.Contains(first.System, "2. Built-in Retina Display (laptop, primary, has focus)") {
 		t.Errorf("system prompt lacks live screen layout:\n%s", first.System)
+	}
+	if !strings.Contains(first.System, "The user's browser is Comet.") {
+		t.Errorf("system prompt lacks the default browser:\n%s", first.System)
 	}
 	if !strings.Contains(first.System, `Slack: "general" on screen 2`) {
 		t.Errorf("system prompt lacks windows:\n%s", first.System)
