@@ -1,0 +1,231 @@
+# Jarvis
+
+An always-on voice assistant for macOS, written in Go.
+
+> "Jarvis, open Chrome on the left monitor."
+> "Put Slack on the right half of my laptop."
+> "Now make it full screen." *(no wake word needed in the 6 second follow-up window)*
+> "Put it back."
+> "Jarvis, turn it down a bit and skip this song."
+
+Speech is transcribed locally by whisper.cpp. Claude decides what to do using tool calling. Hammerspoon carries it out.
+
+```mermaid
+flowchart LR
+    mic[Microphone<br/>malgo / CoreAudio] -->|16 kHz PCM frames| vad[Energy VAD<br/>calibrate, preroll, hangover]
+    vad -->|utterance WAV| whisper[whisper-server<br/>child process, model stays loaded]
+    whisper -->|transcript| gate[Wake word gate<br/>+ hallucination filter]
+    gate -->|command| brain[Claude tool loop<br/>raw HTTP]
+    brain <-->|JSON actions| hs[Hammerspoon bridge<br/>localhost:8765]
+    brain -->|one sentence| say[macOS say<br/>British voice]
+    state[(state.Store)] -.gates.-> vad
+    state -.renders.-> tray[Menu bar]
+```
+
+## Features
+
+- **Local speech-to-text.** whisper.cpp runs as a supervised `whisper-server` subprocess, so the model loads once. A typical command transcribes in about 50 ms on Apple Silicon with `base.en`.
+- **Wake word anywhere in the sentence.** "Jarvis, mute", "Mute, Jarvis" and "Hey Jarvis, mute" all work, as do the misspellings Whisper commonly produces ("Jervis", "Javis").
+- **Follow-up window.** For 6 seconds after a reply you can keep talking without saying "Jarvis".
+- **Whisper hallucination filter.** Whisper sometimes outputs phrases like "Thank you." or "Thanks for watching!" for silence or noise. These are dropped.
+- **Multi-monitor aware.** Screens are numbered left to right by physical position. You can name a screen by number, `left`, `right`, `main`, `laptop`, `external`, or part of its name.
+- **Context.** Every request includes the live display layout, the front windows and the last five commands with their results. That is what makes "put it back" work: Claude restores the previous frame that `move_window` returned.
+- **Menu bar.** The icon shows the state: 🎙 listening, 👂 hearing, 💭 thinking, 🗣 speaking, ⏸ paused. The menu has toggles for pause, wake word and voice replies.
+- **Text mode.** `jarvis -text` lets you type commands. It's useful for testing without a microphone.
+
+## Setup
+
+Requirements: macOS on Apple Silicon or Intel, Go 1.24+, Homebrew.
+
+```sh
+git clone https://github.com/arjunrebel/arjunjarvis && cd arjunjarvis
+
+# 1. Hammerspoon (executes the actions)
+brew install --cask hammerspoon
+open -a Hammerspoon            # then grant Accessibility (see Permissions)
+make hammerspoon               # links jarvis.lua, adds it to init.lua, creates ~/.jarvis_token
+./hammerspoon/test.sh          # read-only smoke test; add --all to move windows around
+
+# 2. whisper.cpp (speech to text)
+brew install whisper-cpp
+make whisper-model             # downloads ggml-base.en.bin (142 MB) to ~/models/whisper
+
+# 3. Configure
+cp .env.example .env           # set ANTHROPIC_API_KEY and WHISPER_MODEL
+
+# 4. Run
+make text                      # type commands first, to check Claude + Hammerspoon
+make run                       # voice mode with menu bar icon
+```
+
+### Permissions
+
+| What | Where | Why |
+|---|---|---|
+| Hammerspoon → **Accessibility** | System Settings → Privacy & Security → Accessibility | Moving and resizing other apps' windows |
+| Your terminal (Terminal, iTerm, Ghostty, …) → **Microphone** | Prompted on first `make run`, or Privacy & Security → Microphone | Mic capture. If you've denied it, Jarvis logs "still waiting for the microphone" and still shuts down cleanly on Ctrl+C |
+
+### Configuration (`.env`)
+
+| Variable | Default | |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | (required) | |
+| `JARVIS_MODEL` | `claude-haiku-4-5-20251001` | Any Messages API model. Haiku is fast and cheap enough for always-on use |
+| `JARVIS_VOICE` | `Daniel` (en-GB) | Any voice listed by `say -v '?'` |
+| `WHISPER_SERVER_BIN` | `whisper-server` | Path to the binary if it isn't on `$PATH` |
+| `WHISPER_MODEL` | (required for voice) | e.g. `~/models/whisper/ggml-base.en.bin` (use `small.en` for more accuracy) |
+| `WHISPER_PORT` | `8178` | |
+| `WHISPER_PROMPT` | empty | Optional initial prompt; see [Design notes](#design-notes) |
+| `JARVIS_FOLLOWUP` | `6s` | How long after a reply the wake word is not needed |
+
+Flags: `-text`, `-mute` (no spoken replies), `-notray` (voice mode without menu bar), `-v` (debug logs), `-env path`.
+
+## Concurrency design
+
+Several things happen at once. The CoreAudio thread delivers samples every few milliseconds. Network calls and speech take seconds. The menu bar can toggle state at any moment. The design keeps each piece of mutable state owned by exactly one goroutine, and the shared parts go through one small synchronized type.
+
+### Goroutines
+
+```
+ Mic.Run (CoreAudio thread)        Segment                     Run
+ ──────────────────────────        ───────────────────────     ────────────────────────────
+ PCM ──frames chan (buf 64)──────▶ VAD, gated by state ─utt──▶ whisper → wake gate →
+ non-blocking send; drops          drains the mic constantly;  Claude tool loop → say
+ frames rather than stall          discards while busy         (one command at a time)
+                                         │                            │
+                                         └──── state.Store ◀──────────┘ ◀── tray loop (clicks)
+```
+
+| Goroutine | Owns | Talks via |
+|---|---|---|
+| **CoreAudio callback** (`audio.Mic`) | the re-chunking buffer | non-blocking send on `frames` (buffered 64 ≈ 2 s) |
+| **Segment** (`assistant.Segment`) | the `VAD` state machine | reads `frames`, sends on unbuffered `utterances` |
+| **Run** (`assistant.Run`) | follow-up deadline, the brain's tool loop | reads `utterances` |
+| **Tray loop** (`tray.menu.loop`) | all menu items | subscribes to `state.Store`, writes toggles to it |
+| **whisper watchdog** | nothing | `whisper.Exited()` → error → whole group shuts down |
+| **main** (locked OS thread) | Cocoa event loop | `systray.Run` |
+
+### Key decisions
+
+1. **The audio callback never blocks.** miniaudio calls us on a real-time thread, and blocking it causes glitches. The callback does a `select` with a `default` case. If the consumer falls behind, frames are dropped and counted (`Mic.Dropped`). Each frame is a fresh slice, because the VAD's preroll ring keeps references to frames.
+
+2. **Segment and Run are separate goroutines.** `Run` blocks for seconds on whisper, Claude and `say`. If it read the mic directly, frames would pile up while it was busy, then it would process stale audio, possibly including Jarvis's own voice. `Segment` drains the mic continuously. While the state says *thinking* or *speaking*, it discards the frames and resets the VAD. That is how "don't record while thinking or speaking" is implemented: by gating at the point where frames are consumed, not by starting and stopping the device.
+
+3. **The utterance channel is unbuffered.** Right before handing an utterance over, `Segment` moves the state `Hearing → Thinking`, which closes the gate. So at most one utterance is ever in flight, and commands are strictly serialized. "Open Chrome" and its spoken reply both finish before the next sentence is considered. The brain runs tool calls sequentially for the same reason, because window operations depend on each other.
+
+4. **`state.Store` is the only shared mutable state.** It holds a mutex-guarded `Snapshot` value (mode plus three toggles). Readers get copies. Two details matter:
+   - **Compare-and-set transitions.** `Segment` uses `CompareAndSetMode(Hearing, Thinking)`. A VAD event that arrives late can't overwrite a state that `Run` has already set, and if you pause mid-sentence the utterance is dropped.
+   - **Latest-wins notification.** Each subscriber gets a channel with a buffer of 1. On every change the store empties the buffer and puts the newest snapshot in. Writers never block on a slow subscriber, and subscribers never work through a backlog of stale states. `TestConcurrentUpdates` runs this under `-race`.
+
+5. **One menu goroutine, unidirectional flow.** A click updates the store, the store notifies the menu loop, and the menu loop renders. The menu never changes its own checkmarks directly, so it always shows the real state, no matter who changed it.
+
+6. **Cancellation is a single tree.** `signal.NotifyContext` (Ctrl+C or SIGTERM) and the menu's Quit both cancel the same root context. `errgroup.WithContext` joins the pipeline goroutines: if any of them fails (for example whisper-server crashes), the group context is cancelled and the rest unwind. `whisper.Stop` is deferred, so the child process is cleaned up on every exit path.
+
+7. **Shutdown can't hang on CoreAudio.** Opening the mic can block indefinitely inside CoreAudio while macOS waits on the permission prompt. I found this while testing. Opening the device therefore happens on its own goroutine. If shutdown arrives first, the blocked cgo call is abandoned and the process exits normally.
+
+8. **The child process is killed by process group.** whisper-server starts with `Setpgid`, and `Stop` sends SIGTERM to the whole group, then SIGKILL after 3 seconds. `sync.Once` makes `Stop` idempotent. Exactly one goroutine calls `cmd.Wait`, and it publishes the result by closing a channel, which other goroutines can safely select on. `stt.Start` also refuses to run if the port is already taken, instead of silently talking to a leftover server from a crashed run.
+
+## The Claude wire format
+
+`internal/brain/anthropic.go` speaks the Messages API over plain `net/http`, so each step of the loop is visible:
+
+```jsonc
+// 1. We send the command, the tools, and a system prompt with live context.
+POST /v1/messages   (x-api-key, anthropic-version: 2023-06-01)
+{ "model": "claude-haiku-4-5-20251001", "max_tokens": 400,
+  "system": "You are Jarvis... Displays (numbered left to right):\n1. DELL U2723QE (external) ...",
+  "tools": [{ "name": "open_app", "input_schema": { ... } }, ...],
+  "messages": [{ "role": "user", "content": [{ "type": "text", "text": "open chrome on the left monitor" }] }] }
+
+// 2. Claude answers with a tool call.
+{ "stop_reason": "tool_use",
+  "content": [{ "type": "tool_use", "id": "toolu_1", "name": "open_app",
+                "input": { "name": "Google Chrome", "screen": "left" } }] }
+
+// 3. We forward name+input to Hammerspoon unchanged, then send back the
+//    assistant turn verbatim plus a tool_result that references its id.
+{ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "toolu_1",
+                                "content": "{\"launched\":\"Google Chrome\",\"placing\":true}" }] }
+
+// 4. Repeat until stop_reason is "end_turn"; the text is what gets spoken.
+{ "stop_reason": "end_turn", "content": [{ "type": "text", "text": "Chrome is on the left monitor." }] }
+```
+
+Tool names match bridge actions one to one, so adding a capability is two steps: add a Lua function to `actions`, then add a schema to `brain.Tools`. Bridge failures go back as `"is_error": true` tool results, so Claude can recover on its own (for example by trying a different app name or calling `list_windows`). Requests that fail with 429, 5xx or 529 (overloaded) are retried with exponential backoff.
+
+## Hammerspoon bridge
+
+`hammerspoon/jarvis.lua` is an `hs.httpserver` bound to `localhost` only. It requires an `X-Jarvis-Token` header that matches `~/.jarvis_token`, which is created with mode 600.
+
+```sh
+curl -s localhost:8765 -H "X-Jarvis-Token: $(cat ~/.jarvis_token)" \
+  -d '{"action":"move_window","args":{"app":"Slack","screen":"laptop","position":"right"}}'
+```
+
+| Action | Args |
+|---|---|
+| `list_screens` | (none) |
+| `list_windows` | `app?` |
+| `open_app` | `name`, `screen?`, `position?` |
+| `move_window` | `app?`, `title?`, `screen?`, `position?`, `frame?` (absolute, for restoring) |
+| `open_url` | `url`, `bundle_id?` |
+| `focus_app` / `hide_app` / `quit_app` | `name` |
+| `set_volume` | `level` (0–100) or `delta` |
+| `media` | `command`: `playpause` \| `next` \| `previous` \| `mute` |
+
+Positions: `full`, `fullscreen`, `minimize`, `center`, `left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, `left_third`, `center_third`, `right_third`, `left_two_thirds`, `right_two_thirds`.
+
+`open_app` returns as soon as the app launches. It then polls for the window (up to 10 seconds) and places it when it appears. Hammerspoon garbage-collects timers that nothing references, which silently cancels them, so every pending timer is kept in `M.pending` until it fires. Windows in native fullscreen are taken out of fullscreen first, and the move is delayed until that animation finishes.
+
+## Tests
+
+```sh
+make test          # unit tests
+make race          # same, with the race detector
+make integration   # runs the real whisper-server on speech synthesized by `say`
+```
+
+- **Full tool loop** (`brain_test.go`): `httptest` fakes of both the Claude API and Hammerspoon. The tests assert:
+  - the live screen layout is in the system prompt
+  - the `tool_use` turn is echoed back and paired with its `tool_result`
+  - bridge errors reach Claude as `is_error`
+  - history feeds the next prompt
+  - 529s are retried
+  - the step limit holds
+- **Wake word** (`wake_test.go`): table-driven. Covers the word at the start, middle and end of a sentence, "hey" and "ok" prefixes, misspellings, the wake word alone, word boundaries ("Jarvisville"), and hallucination filtering.
+- **WAV encoding**: every header field and the sample byte order.
+- **VAD**: synthetic sine-plus-noise audio covers calibration, preroll presence, hangover length, click rejection, single-frame spikes, max length and reset.
+- **Assistant**: the wake gate and follow-up window with an injected clock, voice and wake toggles, and an end-to-end `Segment → Run` pipeline test fed with synthetic frames.
+- **State**: latest-wins notification, compare-and-set, and concurrent writers under `-race`.
+
+## Design notes
+
+- **No whisper prompt by default.** I first set whisper's `--prompt "Jarvis"` to bias recognition toward the name. In the integration test, that made whisper *drop* the wake word: it returned "open chrome on the left monitor". A plausible explanation is that whisper treats the prompt as text that was already said. Without a prompt, the transcript was exactly "Jarvis, open Chrome on the left monitor." So the option still exists but is off.
+- **Energy VAD rather than a neural VAD.** An energy VAD has no model and no cgo beyond malgo, and it's easy to reason about and test. Calibration plus a slowly adapting noise floor plus hysteresis is enough for a desk environment. Silero VAD is the obvious upgrade for noisy rooms.
+- **A whisper-server process rather than cgo bindings.** It keeps the Go build pure apart from malgo, isolates crashes, and Homebrew ships the binary with Metal enabled.
+- **Raw HTTP rather than the SDK.** About 150 lines, and the protocol is the interesting part of the project.
+- **Haiku by default.** In the tool loop, latency matters more than reasoning depth, and most commands take one or two round trips.
+
+## Project layout
+
+```
+cmd/jarvis/          wiring, flags, lifecycle, text REPL
+internal/assistant/  orchestrator: voice pipeline, wake gate, follow-up window
+internal/audio/      malgo capture, VAD, WAV
+internal/brain/      Messages API client, tools, prompt, history, tool loop
+internal/bridge/     Hammerspoon HTTP client
+internal/config/     .env + environment
+internal/speech/     `say`
+internal/state/      shared state store
+internal/stt/        whisper-server supervisor + client
+internal/tray/       menu bar
+internal/wake/       wake word + hallucination filter
+hammerspoon/         jarvis.lua bridge + curl tests
+scripts/             installers
+```
+
+## Limitations and ideas
+
+- `say` can't be interrupted by voice ("Jarvis, stop") because the mic is closed while it speaks. That would need echo cancellation.
+- The energy VAD can be fooled by music or a TV. Turn the wake word on (the default) in shared spaces.
+- Possible next steps: streaming responses so speech starts sooner, Silero VAD, a launchd agent to start Jarvis at login.
