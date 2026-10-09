@@ -67,6 +67,8 @@ make run                       # voice mode with menu bar icon
 
 ### Configuration (`.env`)
 
+Values in `.env` take precedence over the environment, so a globally exported `ANTHROPIC_API_KEY` meant for another tool can't leak in. Anything not in the file falls back to the environment, then the defaults below.
+
 | Variable | Default | |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | (required) | |

@@ -1,5 +1,8 @@
-// Package config loads Jarvis settings from the environment and an optional
-// .env file. Real environment variables always win over the file.
+// Package config loads Jarvis settings from an optional .env file and the
+// environment. The .env file wins: it is this project's explicit config, while
+// the environment can carry unrelated values (for example an ANTHROPIC_API_KEY
+// exported globally for another tool). Environment variables fill in whatever
+// the file leaves unset.
 package config
 
 import (
@@ -40,8 +43,8 @@ const (
 	DefaultAPIBase = "https://api.anthropic.com"
 )
 
-// Load reads envFile (if it exists) into a map, overlays the process
-// environment, and returns a Config with defaults filled in.
+// Load reads envFile (if it exists), falls back to the process environment
+// for unset keys, and returns a Config with defaults filled in.
 func Load(envFile string) (Config, error) {
 	vals := map[string]string{}
 	if envFile != "" {
@@ -54,10 +57,10 @@ func Load(envFile string) (Config, error) {
 		}
 	}
 	get := func(key, def string) string {
-		if v, ok := os.LookupEnv(key); ok && v != "" {
+		if v := vals[key]; v != "" {
 			return v
 		}
-		if v := vals[key]; v != "" {
+		if v := os.Getenv(key); v != "" {
 			return v
 		}
 		return def

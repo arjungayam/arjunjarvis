@@ -44,17 +44,22 @@ func TestLoadPrecedenceAndDefaults(t *testing.T) {
 	t.Setenv("HOME", "/home/test")
 
 	c, err := Load(path)
+	if err != nil || c.FollowUp != 6*time.Second || c.WhisperPort != 8178 {
+		t.Fatalf("defaults not applied: %+v %v", c, err)
+	}
+	t.Setenv("JARVIS_FOLLOWUP", "9s")
+	c, err = Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Model != "from-env" {
-		t.Errorf("Model = %q, env should beat file", c.Model)
+	if c.Model != "from-file" {
+		t.Errorf("Model = %q, .env should beat the environment", c.Model)
 	}
 	if c.Voice != "FileVoice" {
-		t.Errorf("Voice = %q, file should beat default when env is empty", c.Voice)
+		t.Errorf("Voice = %q", c.Voice)
 	}
-	if c.FollowUp != 6*time.Second || c.WhisperPort != 8178 {
-		t.Errorf("defaults not applied: %+v", c)
+	if c.FollowUp != 9*time.Second {
+		t.Errorf("FollowUp = %v, env should fill keys the file lacks", c.FollowUp)
 	}
 	if c.TokenPath != "/home/test/.jarvis_token" {
 		t.Errorf("TokenPath = %q", c.TokenPath)
