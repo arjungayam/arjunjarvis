@@ -183,12 +183,20 @@ local function normalizePosition(p)
   return aliases[p] or p
 end
 
+-- Titles can be very long (terminals put the whole command line in them);
+-- trim them so results stay compact for the model's context.
+local function shortTitle(t)
+  t = t or ""
+  if #t <= 80 then return t end
+  return t:sub(1, 77) .. "..."
+end
+
 local function windowInfo(w)
   local app = w:application()
   return {
     id = w:id(),
     app = app and app:name() or "",
-    title = w:title() or "",
+    title = shortTitle(w:title()),
     screen = screenIndex(w:screen()),
     frame = rectTable(w:frame()),
     focused = (hs.window.focusedWindow() and hs.window.focusedWindow():id() == w:id()) or false,

@@ -29,7 +29,7 @@ if [ ! -s "$HOME/.jarvis_token" ]; then
 fi
 
 if pgrep -xq Hammerspoon; then
-  if command -v hs >/dev/null 2>&1 && hs -c 'hs.reload()' >/dev/null 2>&1; then
+  if command -v hs >/dev/null 2>&1 && hs -c 'hs.timer.doAfter(0.2, hs.reload)' >/dev/null 2>&1; then
     echo "reloaded Hammerspoon"
   else
     killall Hammerspoon; sleep 1; open -g -a Hammerspoon

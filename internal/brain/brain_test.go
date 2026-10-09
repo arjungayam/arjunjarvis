@@ -46,6 +46,11 @@ func (f *fakeHammerspoon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"ok":true,"result":[{"app":"Slack","title":"general","screen":2,"focused":true,"frame":{"x":0,"y":0,"w":1512,"h":944}}]}`)
 	case "open_app":
 		io.WriteString(w, `{"ok":true,"result":{"launched":"Google Chrome","placing":true,"screen":1}}`)
+	case "move_window":
+		// Real results lead with the moved window (long title) and end with
+		// the previous placement.
+		io.WriteString(w, `{"ok":true,"result":{"moved":{"app":"Terminal","title":"`+strings.Repeat("x", 250)+
+			`","screen":2,"frame":{"x":864,"y":33,"w":864,"h":1039}},"previous":{"screen":1,"frame":{"x":-1920,"y":67,"w":863,"h":1030}}}}`)
 	case "quit_app":
 		io.WriteString(w, `{"ok":false,"error":"app is not running: Spotfy"}`)
 	default:
@@ -220,5 +225,18 @@ func TestStepLimit(t *testing.T) {
 	reply, err := b.Handle(context.Background(), "loop forever")
 	if err != nil || !strings.Contains(reply, "too many steps") {
 		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+}
+
+func TestHistoryKeepsPreviousFrameForPutItBack(t *testing.T) {
+	b, fc, _ := setup(t,
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"move_window","input":{"app":"Terminal","screen":"laptop","position":"right"}}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Okay."}]}`)
+	ctx := context.Background()
+	b.Handle(ctx, "put terminal on the right half of my laptop")
+	b.Handle(ctx, "put it back")
+	if sys := fc.requests[2].System; !strings.Contains(sys, `"previous":{"screen":1,"frame":{"x":-1920,"y":67,"w":863,"h":1030}}`) {
+		t.Errorf("previous frame missing from history:\n%s", sys)
 	}
 }

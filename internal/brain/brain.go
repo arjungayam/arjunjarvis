@@ -22,6 +22,10 @@ type Executor interface {
 	Call(ctx context.Context, action string, args json.RawMessage) (json.RawMessage, error)
 }
 
+// maxHistoryResult bounds each tool result kept in history. It must be large
+// enough to keep move_window's "previous" frame, which "put it back" needs.
+const maxHistoryResult = 1000
+
 // Brain holds no per-command state besides History, so one Brain serves the
 // whole process. Handle is called from a single goroutine (the assistant
 // loop), which is what keeps commands strictly ordered.
@@ -126,7 +130,7 @@ func (b *Brain) runTool(ctx context.Context, blk Block, turn *Turn) Block {
 		res.Content = string(out)
 	}
 	turn.Actions = append(turn.Actions, Action{
-		Tool: blk.Name, Input: compact(input), Result: truncate(res.Content, 300), Failed: res.IsError,
+		Tool: blk.Name, Input: compact(input), Result: truncate(res.Content, maxHistoryResult), Failed: res.IsError,
 	})
 	return res
 }
