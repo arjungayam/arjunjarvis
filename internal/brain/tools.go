@@ -25,6 +25,24 @@ var Tools = []Tool{
 		InputSchema: schema(`{"type":"object","properties":{"text":{"type":"string","description":"One short plain sentence, no markdown"}},"required":["text"]}`),
 	},
 	{
+		Name: "split_screen",
+		Description: "Put two apps side by side on one screen using macOS Split View: both full screen, " +
+			"left and right halves, no menu bar or floating windows. Opens apps that aren't running. " +
+			"ALWAYS use this (never open_app or move_window) when the user wants two apps split screen, side by side, " +
+			"or one on the left and one on the right of the same screen.",
+		InputSchema: schema(`{"type":"object","properties":{
+			"left":{"type":"string","description":"App for the left half, e.g. Messages"},
+			"right":{"type":"string","description":"App for the right half, e.g. Terminal"},
+			"screen":{"type":"string","description":` + quote(screenDesc) + `},
+			"native":{"type":"boolean","description":"false = ordinary windows tiled left/right instead of full-screen Split View. Only if the user asks for that."}
+		},"required":["left","right"]}`),
+	},
+	{
+		Name:        "exit_split",
+		Description: "Leave full screen / Split View: for one app, or for every full-screen window on a screen.",
+		InputSchema: schema(`{"type":"object","properties":{"app":{"type":"string"},"screen":{"type":"string","description":` + quote(screenDesc) + `}}}`),
+	},
+	{
 		Name:        "list_screens",
 		Description: "List connected displays, numbered left to right, with names and frames. The current layout is already in the system prompt; call this only if you need a refresh.",
 		InputSchema: schema(`{"type":"object","properties":{}}`),
@@ -76,6 +94,11 @@ var Tools = []Tool{
 			"url":{"type":"string","description":"For new: URL to load in the new tab"},
 			"browser":{"type":"string","description":"Omit to use the user's browser"}
 		},"required":["command"]}`),
+	},
+	{
+		Name:        "merge_windows",
+		Description: "Combine all of the browser's windows into one window (\"put my tabs in the same window\").",
+		InputSchema: schema(`{"type":"object","properties":{"browser":{"type":"string","description":"Omit to use the user's browser"}}}`),
 	},
 	{
 		Name:        "list_tabs",

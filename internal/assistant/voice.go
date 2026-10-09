@@ -37,6 +37,14 @@ import (
 // closes out when frames is closed or ctx ends.
 func (a *Assistant) Segment(ctx context.Context, frames <-chan []int16, vad *audio.VAD, out chan<- []int16) error {
 	defer close(out)
+	// While the assistant speaks, keep the last ~300ms of mic audio so a
+	// barge-in utterance includes its first word, and run the echo-aware
+	// barge-in detector instead of the VAD.
+	var (
+		barge    *audio.BargeIn
+		recent   [][]int16
+		speaking bool
+	)
 	for {
 		var frame []int16
 		select {
@@ -49,7 +57,37 @@ func (a *Assistant) Segment(ctx context.Context, frames <-chan []int16, vad *aud
 			frame = f
 		}
 
-		if !a.State.Get().AcceptingAudio() {
+		snap := a.State.Get()
+		if a.BargeIn && snap.Mode == state.Speaking && !snap.Paused && vad.Threshold() > 0 {
+			if !speaking { // a new reply started
+				speaking = true
+				if barge == nil {
+					barge = audio.NewBargeIn(vad.Threshold())
+				}
+				barge.Threshold = vad.Threshold()
+				barge.Reset()
+				recent = recent[:0]
+				vad.Reset()
+			}
+			recent = append(recent, frame)
+			if len(recent) > 10 {
+				recent = recent[1:]
+			}
+			// Claim Hearing BEFORE stopping the reply. The other order races:
+			// the reply goroutine sees playback end, moves Speaking to
+			// Listening first, and this utterance would then be dropped.
+			if barge.Process(audio.RMS(frame), a.Meter.Level()) &&
+				a.State.CompareAndSetMode(state.Speaking, state.Hearing) {
+				a.Interrupt()
+				a.Log.Info("barge-in: stopped talking to listen")
+				vad.StartWith(recent)
+				speaking = false
+			}
+			continue
+		}
+		speaking = false
+
+		if !snap.AcceptingAudio() {
 			if vad.Active() {
 				vad.Reset()
 				a.State.CompareAndSetMode(state.Hearing, state.Listening)
@@ -104,12 +142,18 @@ func (a *Assistant) handleUtterance(ctx context.Context, pcm []int16) {
 		if ctx.Err() == nil {
 			a.Log.Error("transcribe failed", "err", err)
 		}
-		a.State.SetMode(state.Listening)
+		a.toListening()
 		return
 	}
 	a.Log.Debug("heard", "text", text, "audio", time.Duration(len(pcm))*time.Second/time.Duration(a.SampleRate),
 		"stt", time.Since(start).Round(time.Millisecond))
 	a.HandleTranscript(ctx, text)
+}
+
+// toListening ends a non-command transcript. Compare-and-set: the state may
+// already have moved on.
+func (a *Assistant) toListening() {
+	a.State.CompareAndSetMode(state.Thinking, state.Listening)
 }
 
 // HandleTranscript applies the hallucination filter and wake-word gate, then
@@ -118,7 +162,7 @@ func (a *Assistant) HandleTranscript(ctx context.Context, transcript string) boo
 	text := wake.Clean(transcript)
 	if wake.IsNoise(text) {
 		a.Log.Debug("ignored noise", "text", transcript)
-		a.State.SetMode(state.Listening)
+		a.toListening()
 		return false
 	}
 
@@ -130,7 +174,7 @@ func (a *Assistant) HandleTranscript(ctx context.Context, transcript string) boo
 		cmd = text
 	default:
 		a.Log.Info("ignored (no wake word)", "text", text)
-		a.State.SetMode(state.Listening)
+		a.toListening()
 		return false
 	}
 
@@ -143,7 +187,7 @@ func (a *Assistant) HandleTranscript(ctx context.Context, transcript string) boo
 		} else {
 			a.speak(ctx, "Yes?")
 		}
-		a.State.SetMode(state.Listening)
+		a.finish()
 		a.followUntil = a.now().Add(a.FollowUp)
 		return true
 	}

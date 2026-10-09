@@ -28,6 +28,8 @@ flowchart LR
 
 - **Local speech-to-text.** whisper.cpp runs as a supervised `whisper-server` subprocess, so the model loads once. A typical command transcribes in about 50 ms on Apple Silicon with `base.en`.
 - **"Hey" as the wake word.** No name needed: start a sentence with "hey" ("Hey, mute"). Because "hey" is so common in conversation, it only counts as the first word. Set `JARVIS_WAKE_WORD=jarvis` (or any name) to have a name recognized anywhere in the sentence instead, including the misspellings Whisper produces ("Jervis", "Javis"). Saying just "Hey." plays a chime and opens the follow-up window.
+- **Real split screen.** "Split screen Messages and Terminal on the left monitor" builds a native macOS Split View: both apps full screen in their own Space, not two floating windows. See [Split View](#split-view) for how that's automated.
+- **Talk over it.** If you start speaking while it's replying, it stops mid-sentence and listens (echo-aware barge-in, see [Concurrency](#concurrency-design)).
 - **Modern local voice.** Kokoro-82M runs in-process through sherpa-onnx, loaded once at startup. A one-sentence reply synthesizes in about 0.3 s. `make voices` plays the options; `say` is the fallback.
 - **One Claude round trip for most commands.** Claude sends the spoken reply (a `reply` tool call) in the same message as its actions. If they all succeed, that sentence is spoken immediately, skipping the usual second call.
 - **Follow-up window.** For 6 seconds after a reply you can keep talking without saying "Jarvis".
@@ -86,6 +88,8 @@ Values in `.env` take precedence over the environment, so a globally exported `A
 | `KOKORO_DIR` | `~/models/kokoro/kokoro-multi-lang-v1_0` | |
 | `JARVIS_WAKE_WORD` | `hey` | `hey` counts only at the start of a sentence; a name such as `jarvis` counts anywhere |
 | `JARVIS_SILENCE` | `600ms` | Pause that ends an utterance. Shorter is snappier; too short cuts you off |
+| `JARVIS_BARGE_IN` | `true` | Talking over a reply stops it |
+| `JARVIS_VOCAB` | empty | Extra words for speech recognition, comma separated (your open apps and browser are added automatically) |
 | `WHISPER_SERVER_BIN` | `whisper-server` | Path to the binary if it isn't on `$PATH` |
 | `WHISPER_MODEL` | (required for voice) | e.g. `~/models/whisper/ggml-base.en.bin` (use `small.en` for more accuracy) |
 | `WHISPER_PORT` | `8178` | |
@@ -135,9 +139,13 @@ Several things happen at once. The CoreAudio thread delivers samples every few m
 
 6. **Cancellation is a single tree.** `signal.NotifyContext` (Ctrl+C or SIGTERM) and the menu's Quit both cancel the same root context. `errgroup.WithContext` joins the pipeline goroutines: if any of them fails (for example whisper-server crashes), the group context is cancelled and the rest unwind. `whisper.Stop` is deferred, so the child process is cleaned up on every exit path.
 
-7. **Shutdown can't hang on CoreAudio.** Opening the mic can block indefinitely inside CoreAudio while macOS waits on the permission prompt. I found this while testing. Opening the device therefore happens on its own goroutine. If shutdown arrives first, the blocked cgo call is abandoned and the process exits normally.
+7. **Barge-in without echo cancellation.** While a reply plays, `Segment` keeps reading the mic but runs a `BargeIn` detector instead of the VAD. The mic hears the assistant's own voice, so plain energy detection would interrupt itself. The playback callback publishes its level through an `audio.Meter`: one atomic word written on the audio thread and read by `Segment`. During the first ~0.45 s of each reply the detector learns the echo gain (mic level ÷ playback level). After that it fires only when the mic stays 2.5× above the expected echo for 150 ms.
+   - **Two goroutines are involved.** The reply runs on `Run`, and the detection happens on `Segment`. The cancel func for the current reply is shared under a mutex (`Assistant.Interrupt`).
+   - **Ordering matters.** `Segment` first claims `Speaking → Hearing` with compare-and-set, and only then cancels the reply. In the other order, `Run` can see playback end and reset the state to `Listening` first, and the user's utterance is dropped. `TestBargeIn` caught exactly that race.
+   - The last ~300 ms of mic audio seeds the new utterance, so the first word survives.
+8. **Shutdown can't hang on CoreAudio.** Opening the mic can block indefinitely inside CoreAudio while macOS waits on the permission prompt. I found this while testing. Opening the device therefore happens on its own goroutine. If shutdown arrives first, the blocked cgo call is abandoned and the process exits normally.
 
-8. **The child process is killed by process group.** whisper-server starts with `Setpgid`, and `Stop` sends SIGTERM to the whole group, then SIGKILL after 3 seconds. `sync.Once` makes `Stop` idempotent. Exactly one goroutine calls `cmd.Wait`, and it publishes the result by closing a channel, which other goroutines can safely select on. `stt.Start` also refuses to run if the port is already taken, instead of silently talking to a leftover server from a crashed run.
+9. **The child process is killed by process group.** whisper-server starts with `Setpgid`, and `Stop` sends SIGTERM to the whole group, then SIGKILL after 3 seconds. `sync.Once` makes `Stop` idempotent. Exactly one goroutine calls `cmd.Wait`, and it publishes the result by closing a channel, which other goroutines can safely select on. `stt.Start` also refuses to run if the port is already taken, instead of silently talking to a leftover server from a crashed run.
 
 ## Latency
 
@@ -146,12 +154,37 @@ Measured on an M-series MacBook with Haiku 4.5, after you stop talking:
 | Stage | Time | Notes |
 |---|---|---|
 | End of speech detected | 0.6 s | `JARVIS_SILENCE`; was 0.8 s |
-| whisper transcription | ~0.05 s | `base.en`, Metal |
+| whisper transcription | ~0.1 s | `small.en`, Metal, with a vocabulary prompt |
 | Live context (screens + windows) | ~0.05 s | two bridge calls run concurrently |
 | Claude | ~1.2–1.5 s | one round trip with the `reply` tool; was two (≈0.6 s more) |
 | Kokoro synthesis | ~0.3 s | full-precision model; the int8 build was ~3× slower on Apple Silicon |
 
 How the single round trip works: `reply` is a tool the brain handles itself and never forwards to Hammerspoon. Claude is told to call it in the same message as its actions, phrased as already done. When every action succeeds and none of the calls were lookups (`list_*`) whose results Claude still needs to read, that sentence is spoken right away. Anything else falls back to the normal loop, so a failure still gets an accurate reply. Just asking Claude in the prompt to write text alongside its tool calls wasn't enough: Haiku kept sending the actions on their own.
+
+### Speech recognition
+
+Benchmarked on 15 synthesized commands (5 phrases × 3 macOS voices) containing the names that cause trouble:
+
+| Model | Avg latency | Correct | Typical misses |
+|---|---|---|---|
+| `base.en` | 59 ms | 8/15 | "open the link to an incoming", "first part if I un-my laptop" |
+| `small.en` | 95 ms | 11/15 | "comment tabs", "decimist" |
+| `large-v3-turbo` (q5) | 217 ms | 11/15 | same as small |
+| **`small.en` + vocabulary prompt** | ~100 ms | **13/15** | "open LinkedIn **and comment**" (vs "in Comet") |
+
+The vocabulary prompt is built at startup from your default browser, the apps you have open, and `JARVIS_VOCAB`. The remaining "in Comet"/"and comment" confusion is acoustically almost identical, so the system prompt tells Claude about it, and Claude resolves it ("Opening LinkedIn in Comet.").
+
+## Split View
+
+macOS has no API for Split View, and `hs.window:setFullScreen` only makes a single full-screen window. `split_screen` drives the UI the way a person would:
+
+1. Leave any existing full screen, move both windows to the target screen, and shrink the left window. **Window → Full Screen Tile** silently does nothing for a window that already fills the screen.
+2. Press **Window → Full Screen Tile → Left of Screen** through the accessibility tree. `selectMenuItem` can't reach it, because the submenu isn't populated until it's opened.
+3. macOS now shows a picker of thumbnails on the right half. The picker isn't in the accessibility tree at all. However, while it's up, the **CoreGraphics window list reports each candidate window's bounds as its thumbnail** (accessibility still reports the real frame). That gives a click target for the right window.
+4. Wait until that thumbnail has held still across two polls. Clicking mid-animation misses, and the left window just takes the whole screen. Then click with a separate mouse-down and mouse-up, because the picker ignores instantaneous synthetic clicks.
+5. Verify both windows are full screen. If any step fails, fall back to ordinary left and right halves.
+
+This is also why plain tiling looked broken with **Stage Manager** on: Stage Manager only shows one "stage" at a time, so the second app was placed correctly but stayed hidden in the side strip. Native Split View bypasses Stage Manager.
 
 ## The Claude wire format
 
@@ -198,7 +231,11 @@ curl -s localhost:8765 -H "X-Jarvis-Token: $(cat ~/.jarvis_token)" \
 | `move_window` | `app?`, `title?`, `screen?`, `position?`, `frame?` (absolute, for restoring) |
 | `open_url` | `url`, `browser?`, `new_window?`, `screen?`, `position?` (with no placement it opens as a new tab) |
 | `browser_tab` | `command`: `new` \| `close` \| `next` \| `previous` \| `goto` (+`index`) \| `last` \| `reopen` \| `reload` \| `back` \| `forward`; `url?`, `browser?` |
-| `list_tabs` / `switch_tab` | `browser?` / `query` (part of the title or URL); Chrome-family browsers and Safari |
+| `list_tabs` / `switch_tab` | `browser?` / `query` (part of the title or URL); Chromium browsers (Chrome, Comet, Arc, Brave, Edge, Dia, Vivaldi, Opera) and Safari |
+| `merge_windows` | `browser?`: reopens other windows' tabs in the front window |
+| `split_screen` | `left`, `right`, `screen?`, `native?` (default true: macOS Split View) |
+| `exit_split` | `app?` or `screen?` |
+| `system_info` | (none): default browser and frontmost app, sent to Claude with every command |
 | `focus_app` / `hide_app` / `quit_app` | `name` |
 | `set_volume` | `level` (0–100) or `delta` |
 | `media` | `command`: `playpause` \| `next` \| `previous` \| `mute` |
@@ -259,6 +296,7 @@ scripts/             installers
 
 ## Limitations and ideas
 
-- Replies can't be interrupted by voice ("hey, stop") because the mic is closed while it speaks. That would need echo cancellation.
+- Barge-in uses a learned echo gain rather than real acoustic echo cancellation. Very loud playback or music can make interrupting harder. macOS's voice-processing audio unit would be the proper fix, but miniaudio doesn't expose it.
+- Split View automation depends on the macOS 26 UI (menu names, picker behaviour) and English menu titles.
 - The energy VAD can be fooled by music or a TV. Turn the wake word on (the default) in shared spaces.
 - Possible next steps: streaming responses so speech starts sooner, Silero VAD, a launchd agent to start Jarvis at login.

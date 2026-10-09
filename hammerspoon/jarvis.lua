@@ -531,6 +531,186 @@ pumpOpenQueue = function()
   end)
 end
 
+---------------------------------------------------------------------------
+-- Native split screen (macOS Split View)
+---------------------------------------------------------------------------
+
+local appExists -- defined below
+
+local function axChild(el, title)
+  for _, c in ipairs((el and el.AXChildren) or {}) do
+    if c.AXTitle == title then return c end
+  end
+end
+
+-- Press Window > Full Screen Tile > <side> through the accessibility tree.
+-- (selectMenuItem can't reach it: the submenu is only populated when open.)
+local function pressFullScreenTile(app, side)
+  local ax = hs.axuielement.applicationElement(app)
+  local winMenu = axChild(ax and ax.AXMenuBar, "Window")
+  local tile = axChild(winMenu and winMenu.AXChildren and winMenu.AXChildren[1], "Full Screen Tile")
+  if not tile or not tile.AXEnabled then return false, "Full Screen Tile is unavailable for " .. app:name() end
+  local item = axChild(tile.AXChildren and tile.AXChildren[1], side)
+  if not item then return false, "no '" .. side .. "' menu item" end
+  item:performAction("AXPress")
+  return true
+end
+
+-- While the Split View picker is up, the candidate windows' bounds in the
+-- CoreGraphics window list are their thumbnails (accessibility still reports
+-- the real frames).
+local function thumbnailFrame(win)
+  for _, w in ipairs(hs.window.list(true) or {}) do
+    if w.kCGWindowNumber == win:id() then
+      local b = w.kCGWindowBounds
+      return hs.geometry.rect(b.X, b.Y, b.Width, b.Height)
+    end
+  end
+end
+
+-- The picker ignores instantaneous synthetic clicks; send down and up apart.
+local function slowClick(pt, done)
+  hs.mouse.absolutePosition(pt)
+  after(0.15, function()
+    hs.eventtap.event.newMouseEvent(hs.eventtap.event.types.leftMouseDown, pt):post()
+    after(0.08, function()
+      hs.eventtap.event.newMouseEvent(hs.eventtap.event.types.leftMouseUp, pt):post()
+      if done then done() end
+    end)
+  end)
+end
+
+-- appExists reports whether an app is running or installed, so requests for
+-- apps that don't exist fail immediately instead of in a background timer.
+appExists = function(name)
+  if findApp(name) then return true end
+  for _, dir in ipairs({ "/Applications/", "/System/Applications/", "/System/Applications/Utilities/", os.getenv("HOME") .. "/Applications/" }) do
+    if hs.fs.attributes(dir .. name .. ".app") then return true end
+  end
+  return false
+end
+
+-- Find or launch an app and return its usable window via callback.
+local function withWindow(spec, cb)
+  local name = spec.app or spec.name
+  local app = findApp(name)
+  local win = app and appWindow(app, spec.title)
+  if win then return cb(win) end
+  if not hs.application.launchOrFocus(name) then return cb(nil, "could not open " .. tostring(name)) end
+  waitFor(function()
+    win = appWindow(findApp(name), spec.title)
+    return win ~= nil
+  end, 0.1, 10, function(ok) cb(ok and win or nil, ok and nil or ("no window for " .. name)) end)
+end
+
+local function halves(left, right, screen)
+  place(left, screen, "left")
+  place(right, screen, "right")
+end
+
+-- split_screen puts two windows side by side on one screen. With native
+-- (the default) it uses macOS Split View: both windows full screen in their
+-- own Space, no menu bar, no Stage Manager strip. Steps:
+--   1. leave any existing full screen, move both windows to the screen, and
+--      make the left one smaller than the screen (Full Screen Tile silently
+--      does nothing for a window that already fills it)
+--   2. Window > Full Screen Tile > Left of Screen on the left window
+--   3. click the right window's thumbnail in the picker that appears
+--   4. verify; if anything failed, fall back to plain halves
+function actions.split_screen(args)
+  local leftSpec = type(args.left) == "table" and args.left or { app = args.left }
+  local rightSpec = type(args.right) == "table" and args.right or { app = args.right }
+  if not leftSpec.app or not rightSpec.app then error("split_screen needs left and right apps") end
+  for _, spec in ipairs({ leftSpec, rightSpec }) do
+    if not appExists(spec.app) then error("no app named " .. spec.app) end
+  end
+  local native = args.native ~= false
+
+  withWindow(leftSpec, function(lw, lerr)
+    if not lw then M.log.e("split_screen: " .. lerr); return end
+    withWindow(rightSpec, function(rw, rerr)
+      if not rw then M.log.e("split_screen: " .. rerr); return end
+      local ok, screen = pcall(resolveScreen, args.screen)
+      screen = (ok and screen) or lw:screen()
+
+      local function prepare(nextStep)
+        local wasFull = false
+        for _, w in ipairs({ lw, rw }) do
+          if w:isFullScreen() then w:setFullScreen(false); wasFull = true end
+        end
+        after(wasFull and 1.2 or 0, function()
+          local f = screen:frame()
+          rw:moveToScreen(screen, false, true, 0)
+          lw:setFrame(hs.geometry.rect(f.x + f.w * 0.1, f.y + f.h * 0.1, f.w * 0.6, f.h * 0.75), 0)
+          nextStep()
+        end)
+      end
+
+      if not native then return prepare(function() halves(lw, rw, screen) end) end
+
+      prepare(function()
+        lw:application():activate(true)
+        lw:focus()
+        after(0.8, function()
+          local pressed, why = pressFullScreenTile(lw:application(), "Left of Screen")
+          if not pressed then
+            M.log.w("split_screen: " .. why .. "; using halves")
+            return halves(lw, rw, screen)
+          end
+          -- Wait for the picker, then find the right window's thumbnail.
+          -- Thumbnails animate into place, and a click mid-animation misses
+          -- (the left window then just takes the whole screen), so only
+          -- accept a position that has held still across two polls.
+          local thumb, last
+          local started = hs.timer.secondsSinceEpoch()
+          waitFor(function()
+            if not lw:isFullScreen() then return false end
+            local t = thumbnailFrame(rw)
+            -- a thumbnail is scaled down, unlike the real window
+            if not t or t.w >= rw:frame().w * 0.9 then last = nil; return false end
+            local stable = last and math.abs(t.x - last.x) < 1 and math.abs(t.y - last.y) < 1 and math.abs(t.w - last.w) < 1
+            last = t
+            thumb = t
+            return stable and hs.timer.secondsSinceEpoch() - started > 1.0
+          end, 0.25, 6, function(found)
+            if not found then
+              M.log.w("split_screen: picker thumbnail not found; using halves")
+              if lw:isFullScreen() then lw:setFullScreen(false) end
+              return after(1.2, function() halves(lw, rw, screen) end)
+            end
+            slowClick(thumb.center, function()
+              waitFor(function() return rw:isFullScreen() end, 0.2, 4, function(done)
+                if done then return M.log.i("split_screen: done") end
+                M.log.w("split_screen: right side did not fill; using halves")
+                if lw:isFullScreen() then lw:setFullScreen(false) end
+                after(1.2, function() halves(lw, rw, screen) end)
+              end)
+            end)
+          end)
+        end)
+      end)
+    end)
+  end)
+  return { splitting = true, left = leftSpec.app, right = rightSpec.app, native = native }
+end
+
+-- exit_split takes windows out of full screen / Split View: the named app's
+-- windows, else the ones on the given screen, else the focused screen's.
+function actions.exit_split(args)
+  local key = args.app and args.app:lower()
+  local screen = not key and (resolveScreen(args.screen) or hs.screen.mainScreen()) or nil
+  local out = {}
+  for _, w in ipairs(hs.window.allWindows()) do
+    local name = w:application() and w:application():name() or ""
+    local match = key and name:lower():find(key, 1, true) or (screen and w:screen() and w:screen():id() == screen:id())
+    if w:isFullScreen() and match then
+      w:setFullScreen(false)
+      table.insert(out, name)
+    end
+  end
+  return { exited = out }
+end
+
 function actions.open_url(args)
   if not args.url or args.url == "" then error("open_url needs a url") end
   local url = normalizeURL(args.url)
@@ -621,6 +801,28 @@ function actions.list_tabs(args)
     if #t.url > 120 then t.url = t.url:sub(1, 117) .. "..." end
   end
   return tabs
+end
+
+-- merge_windows moves every tab of the browser's other windows into its
+-- front window. Chromium's scripting can't move tabs between windows, so
+-- each tab is reopened by URL in the front window and the emptied windows
+-- are closed (pages reload; logins and history are unaffected).
+function actions.merge_windows(args)
+  local b = resolveBrowser(args.browser)
+  if b.family ~= "chromium" and b.family ~= "safari" then error("merging windows is not supported for " .. b.name) end
+  if not findApp(b.name) then error(b.name .. " is not running") end
+  local moved = runJXA(string.format([[
+    const app = Application(%s); const ws = app.windows();
+    let n = 0;
+    if (ws.length > 1) {
+      const target = ws[0];
+      for (let i = ws.length - 1; i >= 1; i--) {
+        ws[i].tabs().forEach(t => { target.tabs.push(app.Tab({url: t.url()})); n++; });
+        ws[i].close();
+      }
+    }
+    String(n);]], jsString(b.name)))
+  return { browser = b.name, tabs_moved = tonumber(moved) or 0 }
 end
 
 function actions.switch_tab(args)

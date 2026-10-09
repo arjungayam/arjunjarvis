@@ -37,6 +37,7 @@ type Kokoro struct {
 	sid   int
 	speed float32
 	Log   *slog.Logger
+	Meter *audio.Meter // receives the playback level, for barge-in
 }
 
 // NewKokoro loads the model from dir (an extracted kokoro-*-v1_0 release).
@@ -108,7 +109,7 @@ func (k *Kokoro) Say(ctx context.Context, text string) error {
 		k.Log.Debug("tts", "synth", time.Since(start).Round(time.Millisecond),
 			"audio", time.Duration(len(gen.Samples))*time.Second/time.Duration(gen.SampleRate))
 	}
-	return audio.Play(ctx, gen.Samples, gen.SampleRate)
+	return audio.Play(ctx, gen.Samples, gen.SampleRate, k.Meter)
 }
 
 // Close frees the model.

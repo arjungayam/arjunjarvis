@@ -22,7 +22,7 @@ hammerspoon:
 	./scripts/install-hammerspoon.sh
 
 whisper-model:
-	./scripts/download-model.sh base.en
+	./scripts/download-model.sh small.en
 
 integration:
 	WHISPER_MODEL=$${WHISPER_MODEL:-$$HOME/models/whisper/ggml-base.en.bin} go test -count=1 -tags integration -v ./internal/stt/

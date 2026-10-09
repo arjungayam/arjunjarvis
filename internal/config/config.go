@@ -39,6 +39,8 @@ type Config struct {
 	FollowUp time.Duration // JARVIS_FOLLOWUP, window after a reply where no wake word is needed
 	Silence  time.Duration // JARVIS_SILENCE, pause that ends an utterance
 	WakeWord string        // JARVIS_WAKE_WORD: "hey" (start of sentence) or a name like "jarvis" (anywhere)
+	BargeIn  bool          // JARVIS_BARGE_IN: talking over a reply stops it
+	Vocab    []string      // JARVIS_VOCAB: extra words to bias recognition toward (comma separated)
 }
 
 // Defaults.
@@ -80,6 +82,8 @@ func Load(envFile string) (Config, error) {
 		TTS:           get("JARVIS_TTS", "kokoro"),
 		KokoroDir:     expandHome(get("KOKORO_DIR", filepath.Join(home, "models/kokoro/kokoro-multi-lang-v1_0")), home),
 		WakeWord:      get("JARVIS_WAKE_WORD", "hey"),
+		BargeIn:       get("JARVIS_BARGE_IN", "true") == "true",
+		Vocab:         splitList(get("JARVIS_VOCAB", "")),
 		WhisperBin:    expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
 		WhisperModel:  expandHome(get("WHISPER_MODEL", ""), home),
 		WhisperPrompt: get("WHISPER_PROMPT", ""),
@@ -164,4 +168,14 @@ func expandHome(p, home string) string {
 		return filepath.Join(home, p[2:])
 	}
 	return p
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }

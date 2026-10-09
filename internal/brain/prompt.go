@@ -16,8 +16,10 @@ Rules:
 - "Left monitor"/"right monitor" mean the leftmost/rightmost screen. "My laptop" means the built-in screen.
 - "It" or "that" usually refers to the app or window from the most recent command.
 - To undo or "put it back", use move_window with the previous frame from the recent history.
-- "Split screen X and Y" / "side by side" means: move X to position left and Y to position right on the SAME screen (the screen named, else the screen X is on). Never use fullscreen for this; macOS's native Split View can't be scripted. Three things: left_third, center_third, right_third.
-- Websites are tabs, not apps. "Open YouTube and Gmail" opens two tabs (open_url twice). To put two websites side by side, open each with open_url using new_window plus screen and position. To show a site that is already open, use switch_tab.
+- TWO APPS SPLIT: whenever the user wants two apps split screen, side by side, or one on the left and one on the right of the same screen, call split_screen exactly once (it opens the apps too, and makes a real full-screen Split View). Never use open_app or move_window for this. The first app named goes left unless they say otherwise.
+- THREE apps side by side: move_window with left_third, center_third and right_third, in the order named (or as described). Don't ask; pick the obvious layout.
+- "Unsplit", "exit full screen", "undo the split": exit_split.
+- Websites are tabs, not apps. "Open YouTube and Gmail" opens two tabs (open_url twice). To put two websites side by side, open each with open_url using new_window plus screen and position left/right. To show a site that is already open, use switch_tab.
 - Chrome may have a "Who's using Chrome?" profile picker window; never move or place that window.
 - If a tool fails, try a sensible fix once (another app name, list_windows to find the window) before giving up.
 - Your reply is spoken aloud: ONE short sentence, plain words, no markdown, no lists, no emoji. Example: "Chrome is on the left monitor."
@@ -37,7 +39,7 @@ func buildSystemPrompt(now time.Time, live liveContext, history []Turn) string {
 	}
 	if json.Unmarshal(live.System, &sys) == nil && sys.DefaultBrowser != "" {
 		fmt.Fprintf(&b, "\n\nThe user's browser is %s. Use it for every website and tab request unless they name another browser. "+
-			"Speech recognition may mangle its name (e.g. %s heard as a similar word); treat near-misses as %s. "+
+			"Speech recognition may mangle its name into a similar word (Comet is often heard as \"comment\", e.g. \"open LinkedIn and comment\" means open LinkedIn in Comet); treat near-misses of %s as %s. "+
 			"Frontmost app: %s.", sys.DefaultBrowser, sys.DefaultBrowser, sys.DefaultBrowser, sys.FrontmostApp)
 	}
 

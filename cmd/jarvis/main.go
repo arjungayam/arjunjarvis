@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -63,12 +64,13 @@ func main() {
 
 // newSpeaker loads the configured TTS engine, falling back to macOS `say`
 // if Kokoro isn't available so the assistant still works.
-func newSpeaker(cfg config.Config, log *slog.Logger) (assistant.Speaker, func()) {
+func newSpeaker(cfg config.Config, meter *audio.Meter, log *slog.Logger) (assistant.Speaker, func()) {
 	if cfg.TTS == "kokoro" {
 		start := time.Now()
 		k, err := speech.NewKokoro(cfg.KokoroDir, cfg.Voice, cfg.Speed)
 		if err == nil {
 			k.Log = log
+			k.Meter = meter
 			log.Info("voice ready", "engine", "kokoro", "voice", cfg.Voice, "load", time.Since(start).Round(time.Millisecond))
 			return k, k.Close
 		}
@@ -95,7 +97,10 @@ func run(o options, log *slog.Logger) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	speaker, closeSpeaker := newSpeaker(cfg, log)
+	// The speaker reports its playback level here; the segmenter reads it to
+	// tell the assistant's own echo from the user talking over it.
+	meter := &audio.Meter{}
+	speaker, closeSpeaker := newSpeaker(cfg, meter, log)
 	defer closeSpeaker()
 	if o.say != "" {
 		return speaker.Say(ctx, o.say)
@@ -121,6 +126,8 @@ func run(o options, log *slog.Logger) error {
 		Log:        log,
 		Wake:       wake.NewMatcher(cfg.WakeWord),
 		Ack:        speech.Chime,
+		BargeIn:    cfg.BargeIn,
+		Meter:      meter,
 		SampleRate: vadCfg.SampleRate,
 		FollowUp:   cfg.FollowUp,
 		EchoGuard:  250 * time.Millisecond,
@@ -129,7 +136,7 @@ func run(o options, log *slog.Logger) error {
 	if o.text {
 		return runText(ctx, asst, cfg)
 	}
-	voice := func() error { return runVoice(ctx, asst, cfg, vadCfg, log) }
+	voice := func() error { return runVoice(ctx, asst, b.Exec, cfg, vadCfg, log) }
 	if o.noTray {
 		return voice()
 	}
@@ -139,9 +146,14 @@ func run(o options, log *slog.Logger) error {
 // runVoice starts whisper-server and the three pipeline goroutines (see
 // internal/assistant/voice.go for the design). errgroup ties their lifetimes
 // together: if any returns an error, gctx is cancelled and the rest unwind.
-func runVoice(ctx context.Context, a *assistant.Assistant, cfg config.Config, vadCfg audio.VADConfig, log *slog.Logger) error {
+func runVoice(ctx context.Context, a *assistant.Assistant, exec brain.Executor, cfg config.Config, vadCfg audio.VADConfig, log *slog.Logger) error {
+	prompt := cfg.WhisperPrompt
+	if prompt == "" {
+		prompt = vocabularyPrompt(ctx, exec, cfg.Vocab)
+		log.Debug("whisper vocabulary", "prompt", prompt)
+	}
 	whisper, err := stt.Start(ctx, stt.ServerConfig{
-		Bin: cfg.WhisperBin, Model: cfg.WhisperModel, Port: cfg.WhisperPort, Prompt: cfg.WhisperPrompt,
+		Bin: cfg.WhisperBin, Model: cfg.WhisperModel, Port: cfg.WhisperPort, Prompt: prompt,
 	}, log)
 	if err != nil {
 		return err
@@ -217,4 +229,42 @@ func runText(ctx context.Context, a *assistant.Assistant, cfg config.Config) err
 			fmt.Println("Jarvis:", reply)
 		}
 	}
+}
+
+// vocabularyPrompt builds whisper's initial prompt from the names the user is
+// likely to say: their browser, the apps they have open, and JARVIS_VOCAB.
+// Measured on synthesized commands with small.en, it fixed "comment tabs"
+// -> "Comet tabs" and "demos" -> "Desmos" without hurting the "hey" prefix.
+// (Biasing toward a wake *name* is different: prompting with "Jarvis" made
+// whisper drop the name from transcripts.)
+func vocabularyPrompt(ctx context.Context, exec brain.Executor, extra []string) string {
+	seen := map[string]bool{}
+	var words []string
+	add := func(w string) {
+		if w != "" && !seen[strings.ToLower(w)] && len(words) < 30 {
+			seen[strings.ToLower(w)] = true
+			words = append(words, w)
+		}
+	}
+	for _, w := range extra {
+		add(w)
+	}
+	var sys struct {
+		DefaultBrowser string `json:"default_browser"`
+	}
+	if raw, err := exec.Call(ctx, "system_info", nil); err == nil && json.Unmarshal(raw, &sys) == nil {
+		add(sys.DefaultBrowser)
+	}
+	var wins []struct {
+		App string `json:"app"`
+	}
+	if raw, err := exec.Call(ctx, "list_windows", nil); err == nil && json.Unmarshal(raw, &wins) == nil {
+		for _, w := range wins {
+			add(w.App)
+		}
+	}
+	for _, w := range []string{"Terminal", "Messages", "Chrome", "Slack", "Spotify", "LinkedIn", "YouTube"} {
+		add(w)
+	}
+	return strings.Join(words, ", ") + "."
 }

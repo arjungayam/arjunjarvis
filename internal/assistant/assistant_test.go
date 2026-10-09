@@ -14,11 +14,22 @@ import (
 	"github.com/arjunrebel/arjunjarvis/internal/wake"
 )
 
-type fakeBrain struct{ commands []string }
+type fakeBrain struct {
+	mu       sync.Mutex
+	commands []string
+}
 
 func (f *fakeBrain) Handle(_ context.Context, cmd string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.commands = append(f.commands, cmd)
 	return "Done.", nil
+}
+
+func (f *fakeBrain) commandsSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.commands...)
 }
 
 type fakeSpeaker struct {
@@ -176,4 +187,103 @@ func TestPipeline(t *testing.T) {
 	if len(fb.commands) != 1 || fb.commands[0] != "open Chrome" {
 		t.Fatalf("commands = %q", fb.commands)
 	}
+}
+
+// blockingSpeaker talks "forever" on its first reply (until cancelled) and
+// returns immediately afterwards.
+type blockingSpeaker struct {
+	calls       int
+	interrupted chan struct{}
+}
+
+func (s *blockingSpeaker) Say(ctx context.Context, _ string) error {
+	s.calls++
+	if s.calls > 1 {
+		return nil
+	}
+	<-ctx.Done()
+	close(s.interrupted)
+	return ctx.Err()
+}
+
+type seqSTT struct {
+	mu    sync.Mutex
+	texts []string
+}
+
+func (s *seqSTT) Transcribe(context.Context, []byte) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.texts[0]
+	s.texts = s.texts[1:]
+	return t, nil
+}
+
+// TestBargeIn: while the first reply is playing, the user starts talking.
+// The reply must stop, and what they said must become the next command
+// (no wake word needed: it lands in the follow-up window).
+func TestBargeIn(t *testing.T) {
+	a, fb, _, _ := newTest(t)
+	sp := &blockingSpeaker{interrupted: make(chan struct{})}
+	a.Speaker = sp
+	a.BargeIn = true
+	a.Meter = &audio.Meter{}
+	a.STT = &seqSTT{texts: []string{"Hey, open Chrome.", "Actually open Safari."}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	frames := make(chan []int16)
+	utts := make(chan []int16)
+	vad := audio.NewVAD(audio.DefaultVADConfig())
+	i := 0
+	frame := func(amp float64) []int16 {
+		f := make([]int16, 480)
+		for j := range f {
+			f[j] = int16(amp * math.Sin(float64(i*480+j)*0.09))
+		}
+		i++
+		return f
+	}
+	push := func(n int, amp float64) {
+		for k := 0; k < n; k++ {
+			frames <- frame(amp)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() { a.Segment(ctx, frames, vad, utts); close(done) }()
+	go a.Run(ctx, utts)
+
+	push(34, 0)    // calibrate
+	push(30, 6000) // "Hey, open Chrome."
+	push(30, 0)    // end of utterance -> Run starts the first command
+
+	// Wait until the reply is playing, then talk over it.
+	deadline := time.Now().Add(2 * time.Second)
+	for a.State.Get().Mode != state.Speaking {
+		if time.Now().After(deadline) {
+			t.Fatal("never started speaking")
+		}
+		push(1, 0)
+	}
+	push(30, 6000) // "Actually open Safari."
+	select {
+	case <-sp.interrupted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reply was not interrupted")
+	}
+	push(30, 0) // end of the barge-in utterance
+
+	deadline = time.Now().Add(2 * time.Second)
+	for len(fb.commandsSnapshot()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("commands = %q", fb.commandsSnapshot())
+		}
+		push(1, 0)
+	}
+	if got := fb.commandsSnapshot(); got[0] != "open Chrome" || got[1] != "Actually open Safari." {
+		t.Errorf("commands = %q", got)
+	}
+	close(frames)
+	<-done
 }

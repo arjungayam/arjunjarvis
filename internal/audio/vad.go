@@ -111,6 +111,17 @@ func (v *VAD) Reset() {
 	v.silentFrames, v.voicedFrames = 0, 0
 }
 
+// StartWith begins an utterance immediately with the given frames, used when
+// the user barges in while the assistant is speaking.
+func (v *VAD) StartWith(frames [][]int16) {
+	v.Reset()
+	v.speaking = true
+	for _, f := range frames {
+		v.utt = append(v.utt, f...)
+	}
+	v.voicedFrames = len(frames)
+}
+
 // Process consumes one frame.
 func (v *VAD) Process(frame []int16) Event {
 	e := RMS(frame)
