@@ -167,10 +167,12 @@ Benchmarked on 15 synthesized commands (5 phrases × 3 macOS voices) containing 
 
 | Model | Avg latency | Correct | Typical misses |
 |---|---|---|---|
-| `base.en` | 59 ms | 8/15 | "open the link to an incoming", "first part if I un-my laptop" |
-| `small.en` | 95 ms | 11/15 | "comment tabs", "decimist" |
-| `large-v3-turbo` (q5) | 217 ms | 11/15 | same as small |
-| **`small.en` + vocabulary prompt** | ~100 ms | **13/15** | "open LinkedIn **and comment**" (vs "in Comet") |
+| `base.en` | 59 ms | 6/15 | "open the link to an incoming", "first part if I un-my laptop", "two-comit tabs" |
+| `small.en` | 95 ms | 9/15 | "comic tabs", "decimist", "and comment" |
+| `large-v3-turbo` (q5) | 217 ms | 8/15 | "comment tabs", "Desmas", "and comment" |
+| **`small.en` + vocabulary prompt** | ~100 ms | **11/15** | "open LinkedIn **and comment**" (vs "in Comet") ×3, "demos" ×1 |
+
+A transcript counts as correct if every name and action survives ("messages *in* Terminal" counts; "comment tabs" doesn't).
 
 The vocabulary prompt is built at startup from your default browser, the apps you have open, and `JARVIS_VOCAB`. The remaining "in Comet"/"and comment" confusion is acoustically almost identical, so the system prompt tells Claude about it, and Claude resolves it ("Opening LinkedIn in Comet.").
 
