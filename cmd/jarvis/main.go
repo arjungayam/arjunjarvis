@@ -28,36 +28,79 @@ import (
 	"github.com/arjunrebel/arjunjarvis/internal/state"
 	"github.com/arjunrebel/arjunjarvis/internal/stt"
 	"github.com/arjunrebel/arjunjarvis/internal/tray"
+	"github.com/arjunrebel/arjunjarvis/internal/wake"
 )
 
+// options are the command-line flags.
+type options struct {
+	text, mute, noTray, verbose bool
+	envFile, say, voice         string
+}
+
 func main() {
-	var (
-		textMode = flag.Bool("text", false, "type commands instead of speaking")
-		envFile  = flag.String("env", ".env", "path to .env file")
-		mute     = flag.Bool("mute", false, "don't speak replies")
-		noTray   = flag.Bool("notray", false, "voice mode without the menu bar icon")
-		verbose  = flag.Bool("v", false, "debug logging")
-	)
+	var o options
+	flag.BoolVar(&o.text, "text", false, "type commands instead of speaking")
+	flag.StringVar(&o.envFile, "env", ".env", "path to .env file")
+	flag.BoolVar(&o.mute, "mute", false, "don't speak replies")
+	flag.BoolVar(&o.noTray, "notray", false, "voice mode without the menu bar icon")
+	flag.BoolVar(&o.verbose, "v", false, "debug logging")
+	flag.StringVar(&o.say, "say", "", "speak this text with the configured voice and exit (try voices)")
+	flag.StringVar(&o.voice, "voice", "", "override JARVIS_VOICE")
 	flag.Parse()
 
 	level := slog.LevelInfo
-	if *verbose {
+	if o.verbose {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
-	if err := run(*textMode, *noTray, *envFile, *mute, log); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(o, log); err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(textMode, noTray bool, envFile string, mute bool, log *slog.Logger) error {
-	cfg, err := config.Load(envFile)
+// newSpeaker loads the configured TTS engine, falling back to macOS `say`
+// if Kokoro isn't available so the assistant still works.
+func newSpeaker(cfg config.Config, log *slog.Logger) (assistant.Speaker, func()) {
+	if cfg.TTS == "kokoro" {
+		start := time.Now()
+		k, err := speech.NewKokoro(cfg.KokoroDir, cfg.Voice, cfg.Speed)
+		if err == nil {
+			k.Log = log
+			log.Info("voice ready", "engine", "kokoro", "voice", cfg.Voice, "load", time.Since(start).Round(time.Millisecond))
+			return k, k.Close
+		}
+		log.Warn("kokoro unavailable, falling back to say", "err", err)
+		cfg.Voice = config.DefaultSayVoice
+	}
+	return speech.Say{Voice: cfg.Voice}, func() {}
+}
+
+func run(o options, log *slog.Logger) error {
+	cfg, err := config.Load(o.envFile)
 	if err != nil {
 		return err
 	}
+	if o.voice != "" {
+		cfg.Voice = o.voice
+	}
+
+	// Root context: cancelled by Ctrl+C / SIGTERM. Everything downstream
+	// (HTTP calls, speech, the audio pipeline, whisper-server) hangs off it.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// A second cancel source for the menu bar's Quit item.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	speaker, closeSpeaker := newSpeaker(cfg, log)
+	defer closeSpeaker()
+	if o.say != "" {
+		return speaker.Say(ctx, o.say)
+	}
+
 	if cfg.APIKey == "" {
 		return errors.New("ANTHROPIC_API_KEY is not set (put it in .env)")
 	}
@@ -66,36 +109,31 @@ func run(textMode, noTray bool, envFile string, mute bool, log *slog.Logger) err
 		return err
 	}
 
-	// Root context: cancelled by Ctrl+C / SIGTERM. Everything downstream
-	// (HTTP calls, `say`, the audio pipeline, whisper-server) hangs off it.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// A second cancel source for the menu bar's Quit item.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	b := brain.New(brain.NewClaude(cfg.APIBase, cfg.APIKey), bridge.New(cfg.BridgeURL, token), cfg.Model)
 	b.Log = log
-	store := state.New(state.Snapshot{WakeWord: true, VoiceReplies: !mute})
+	store := state.New(state.Snapshot{WakeWord: true, VoiceReplies: !o.mute})
 	vadCfg := audio.DefaultVADConfig()
+	vadCfg.Hangover = cfg.Silence
 	asst := &assistant.Assistant{
 		Brain:      b,
-		Speaker:    speech.Say{Voice: cfg.Voice},
+		Speaker:    speaker,
 		State:      store,
 		Log:        log,
+		Wake:       wake.NewMatcher(cfg.WakeWord),
+		Ack:        speech.Chime,
 		SampleRate: vadCfg.SampleRate,
 		FollowUp:   cfg.FollowUp,
 		EchoGuard:  250 * time.Millisecond,
 	}
 
-	if textMode {
+	if o.text {
 		return runText(ctx, asst, cfg)
 	}
 	voice := func() error { return runVoice(ctx, asst, cfg, vadCfg, log) }
-	if noTray {
+	if o.noTray {
 		return voice()
 	}
-	return tray.Run(ctx, store, cancel, voice)
+	return tray.Run(ctx, store, asst.Wake.Word, cancel, voice)
 }
 
 // runVoice starts whisper-server and the three pipeline goroutines (see
@@ -135,7 +173,7 @@ func runVoice(ctx context.Context, a *assistant.Assistant, cfg config.Config, va
 		}
 	})
 
-	log.Info("listening; say \"Jarvis, ...\"", "model", cfg.Model, "voice", cfg.Voice)
+	log.Info(fmt.Sprintf("listening; say \"%s, ...\"", a.Wake.Word), "model", cfg.Model, "voice", cfg.Voice)
 	err = g.Wait()
 	if d := mic.Dropped(); d > 0 {
 		log.Warn("dropped mic frames", "count", d)

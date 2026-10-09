@@ -26,3 +26,9 @@ func (s Say) Say(ctx context.Context, text string) error {
 	args = append(args, "--", text)
 	return exec.CommandContext(ctx, "say", args...).Run()
 }
+
+// Chime plays a short system sound to acknowledge a bare wake word, which
+// feels faster and less intrusive than speaking "Yes?".
+func Chime(ctx context.Context) {
+	_ = exec.CommandContext(ctx, "afplay", "/System/Library/Sounds/Pop.aiff").Run()
+}

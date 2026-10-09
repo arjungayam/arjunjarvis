@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/arjunrebel/arjunjarvis/internal/state"
+	"github.com/arjunrebel/arjunjarvis/internal/wake"
 )
 
 // Brain answers a command (implemented by *brain.Brain).
@@ -36,6 +37,10 @@ type Assistant struct {
 	STT     Transcriber
 	State   *state.Store
 	Log     *slog.Logger
+	Wake    *wake.Matcher
+	// Ack acknowledges a bare wake word ("Hey."), e.g. with a chime. If nil,
+	// the assistant says "Yes?".
+	Ack func(ctx context.Context)
 
 	SampleRate int
 	FollowUp   time.Duration    // after a reply, accept commands without the wake word

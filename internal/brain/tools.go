@@ -11,8 +11,19 @@ const positionDesc = `Where on the screen: full, fullscreen (native macOS fullsc
 
 func schema(s string) json.RawMessage { return json.RawMessage(s) }
 
+// ReplyTool is handled by the brain itself, never forwarded to Hammerspoon.
+// It exists so Claude can deliver the spoken sentence in the same message as
+// its actions (see the fast path in Brain.Handle).
+const ReplyTool = "reply"
+
 // Tools is the tool list sent with every request.
 var Tools = []Tool{
+	{
+		Name: ReplyTool,
+		Description: "Say one short sentence to the user. Call it IN THE SAME MESSAGE as your action tools, " +
+			"phrased as already done (\"Chrome is on the left monitor.\"). It is spoken as soon as the actions succeed.",
+		InputSchema: schema(`{"type":"object","properties":{"text":{"type":"string","description":"One short plain sentence, no markdown"}},"required":["text"]}`),
+	},
 	{
 		Name:        "list_screens",
 		Description: "List connected displays, numbered left to right, with names and frames. The current layout is already in the system prompt; call this only if you need a refresh.",

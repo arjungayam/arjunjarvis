@@ -1,16 +1,16 @@
 # Jarvis
 
-An always-on voice assistant for macOS, written in Go.
+An always-on voice assistant for macOS, written in Go. It has no name to call it by: you start a sentence with "hey".
 
-> "Jarvis, open Chrome on the left monitor."
+> "Hey, open Chrome on the left monitor."
 > "Put Slack on the right half of my laptop."
 > "Now make it full screen." *(no wake word needed in the 6 second follow-up window)*
 > "Put it back."
-> "Jarvis, turn it down a bit and skip this song."
+> "Hey, turn it down a bit and skip this song."
 > "Put Hacker News and The Verge side by side on the left monitor."
 > "Go to my YouTube tab." / "Close this tab."
 
-Speech is transcribed locally by whisper.cpp. Claude decides what to do using tool calling. Hammerspoon carries it out.
+Speech is transcribed locally by whisper.cpp. Claude decides what to do using tool calling. Hammerspoon carries it out. Replies are spoken with Kokoro, a local neural voice.
 
 ```mermaid
 flowchart LR
@@ -19,7 +19,7 @@ flowchart LR
     whisper -->|transcript| gate[Wake word gate<br/>+ hallucination filter]
     gate -->|command| brain[Claude tool loop<br/>raw HTTP]
     brain <-->|JSON actions| hs[Hammerspoon bridge<br/>localhost:8765]
-    brain -->|one sentence| say[macOS say<br/>British voice]
+    brain -->|one sentence| say[Kokoro neural TTS<br/>local, via sherpa-onnx]
     state[(state.Store)] -.gates.-> vad
     state -.renders.-> tray[Menu bar]
 ```
@@ -27,7 +27,9 @@ flowchart LR
 ## Features
 
 - **Local speech-to-text.** whisper.cpp runs as a supervised `whisper-server` subprocess, so the model loads once. A typical command transcribes in about 50 ms on Apple Silicon with `base.en`.
-- **Wake word anywhere in the sentence.** "Jarvis, mute", "Mute, Jarvis" and "Hey Jarvis, mute" all work, as do the misspellings Whisper commonly produces ("Jervis", "Javis").
+- **"Hey" as the wake word.** No name needed: start a sentence with "hey" ("Hey, mute"). Because "hey" is so common in conversation, it only counts as the first word. Set `JARVIS_WAKE_WORD=jarvis` (or any name) to have a name recognized anywhere in the sentence instead, including the misspellings Whisper produces ("Jervis", "Javis"). Saying just "Hey." plays a chime and opens the follow-up window.
+- **Modern local voice.** Kokoro-82M runs in-process through sherpa-onnx, loaded once at startup. A one-sentence reply synthesizes in about 0.3 s. `make voices` plays the options; `say` is the fallback.
+- **One Claude round trip for most commands.** Claude sends the spoken reply (a `reply` tool call) in the same message as its actions. If they all succeed, that sentence is spoken immediately, skipping the usual second call.
 - **Follow-up window.** For 6 seconds after a reply you can keep talking without saying "Jarvis".
 - **Whisper hallucination filter.** Whisper sometimes outputs phrases like "Thank you." or "Thanks for watching!" for silence or noise. These are dropped.
 - **Multi-monitor aware.** Screens are numbered left to right by physical position. You can name a screen by number, `left`, `right`, `main`, `laptop`, `external`, or part of its name.
@@ -48,9 +50,11 @@ open -a Hammerspoon            # then grant Accessibility (see Permissions)
 make hammerspoon               # links jarvis.lua, adds it to init.lua, creates ~/.jarvis_token
 ./hammerspoon/test.sh          # read-only smoke test; add --all to move windows around
 
-# 2. whisper.cpp (speech to text)
+# 2. whisper.cpp (speech to text) and Kokoro (voice)
 brew install whisper-cpp
 make whisper-model             # downloads ggml-base.en.bin (142 MB) to ~/models/whisper
+make kokoro-model              # downloads Kokoro v1.0 (350 MB) to ~/models/kokoro
+make voices                    # optional: hear the voices, then set JARVIS_VOICE
 
 # 3. Configure
 cp .env.example .env           # set ANTHROPIC_API_KEY and WHISPER_MODEL
@@ -76,14 +80,19 @@ Values in `.env` take precedence over the environment, so a globally exported `A
 |---|---|---|
 | `ANTHROPIC_API_KEY` | (required) | |
 | `JARVIS_MODEL` | `claude-haiku-4-5-20251001` | Any Messages API model. Haiku is fast and cheap enough for always-on use |
-| `JARVIS_VOICE` | `Daniel` (en-GB) | Any voice listed by `say -v '?'` |
+| `JARVIS_TTS` | `kokoro` | `kokoro` (neural, local) or `say` (macOS voices) |
+| `JARVIS_VOICE` | `af_heart` | Kokoro: `af_heart`, `af_bella`, `am_michael`, `bf_emma`, `bm_george`, … (a/b = American/British, f/m = female/male). With `say`: any voice from `say -v '?'` |
+| `JARVIS_SPEED` | `1.1` | Kokoro speaking rate |
+| `KOKORO_DIR` | `~/models/kokoro/kokoro-multi-lang-v1_0` | |
+| `JARVIS_WAKE_WORD` | `hey` | `hey` counts only at the start of a sentence; a name such as `jarvis` counts anywhere |
+| `JARVIS_SILENCE` | `600ms` | Pause that ends an utterance. Shorter is snappier; too short cuts you off |
 | `WHISPER_SERVER_BIN` | `whisper-server` | Path to the binary if it isn't on `$PATH` |
 | `WHISPER_MODEL` | (required for voice) | e.g. `~/models/whisper/ggml-base.en.bin` (use `small.en` for more accuracy) |
 | `WHISPER_PORT` | `8178` | |
 | `WHISPER_PROMPT` | empty | Optional initial prompt; see [Design notes](#design-notes) |
 | `JARVIS_FOLLOWUP` | `6s` | How long after a reply the wake word is not needed |
 
-Flags: `-text`, `-mute` (no spoken replies), `-notray` (voice mode without menu bar), `-v` (debug logs), `-env path`.
+Flags: `-text`, `-mute` (no spoken replies), `-notray` (voice mode without menu bar), `-v` (debug logs, including per-stage timings), `-say "text"` (speak and exit), `-voice name`, `-env path`.
 
 ## Concurrency design
 
@@ -129,6 +138,20 @@ Several things happen at once. The CoreAudio thread delivers samples every few m
 7. **Shutdown can't hang on CoreAudio.** Opening the mic can block indefinitely inside CoreAudio while macOS waits on the permission prompt. I found this while testing. Opening the device therefore happens on its own goroutine. If shutdown arrives first, the blocked cgo call is abandoned and the process exits normally.
 
 8. **The child process is killed by process group.** whisper-server starts with `Setpgid`, and `Stop` sends SIGTERM to the whole group, then SIGKILL after 3 seconds. `sync.Once` makes `Stop` idempotent. Exactly one goroutine calls `cmd.Wait`, and it publishes the result by closing a channel, which other goroutines can safely select on. `stt.Start` also refuses to run if the port is already taken, instead of silently talking to a leftover server from a crashed run.
+
+## Latency
+
+Measured on an M-series MacBook with Haiku 4.5, after you stop talking:
+
+| Stage | Time | Notes |
+|---|---|---|
+| End of speech detected | 0.6 s | `JARVIS_SILENCE`; was 0.8 s |
+| whisper transcription | ~0.05 s | `base.en`, Metal |
+| Live context (screens + windows) | ~0.05 s | two bridge calls run concurrently |
+| Claude | ~1.2–1.5 s | one round trip with the `reply` tool; was two (≈0.6 s more) |
+| Kokoro synthesis | ~0.3 s | full-precision model; the int8 build was ~3× slower on Apple Silicon |
+
+How the single round trip works: `reply` is a tool the brain handles itself and never forwards to Hammerspoon. Claude is told to call it in the same message as its actions, phrased as already done. When every action succeeds and none of the calls were lookups (`list_*`) whose results Claude still needs to read, that sentence is spoken right away. Anything else falls back to the normal loop, so a failure still gets an accurate reply. Just asking Claude in the prompt to write text alongside its tool calls wasn't enough: Haiku kept sending the actions on their own.
 
 ## The Claude wire format
 
@@ -209,6 +232,7 @@ make integration   # runs the real whisper-server on speech synthesized by `say`
 
 ## Design notes
 
+- **Why "hey" only counts as the first word.** Treating "hey" like a name and matching it anywhere would trigger on half of all conversations nearby. Matching only at the start of an utterance keeps it usable without a name. The wake word toggle in the menu is still there for quiet rooms.
 - **No whisper prompt by default.** I first set whisper's `--prompt "Jarvis"` to bias recognition toward the name. In the integration test, that made whisper *drop* the wake word: it returned "open chrome on the left monitor". A plausible explanation is that whisper treats the prompt as text that was already said. Without a prompt, the transcript was exactly "Jarvis, open Chrome on the left monitor." So the option still exists but is off.
 - **Energy VAD rather than a neural VAD.** An energy VAD has no model and no cgo beyond malgo, and it's easy to reason about and test. Calibration plus a slowly adapting noise floor plus hysteresis is enough for a desk environment. Silero VAD is the obvious upgrade for noisy rooms.
 - **A whisper-server process rather than cgo bindings.** It keeps the Go build pure apart from malgo, isolates crashes, and Homebrew ships the binary with Metal enabled.
@@ -220,11 +244,11 @@ make integration   # runs the real whisper-server on speech synthesized by `say`
 ```
 cmd/jarvis/          wiring, flags, lifecycle, text REPL
 internal/assistant/  orchestrator: voice pipeline, wake gate, follow-up window
-internal/audio/      malgo capture, VAD, WAV
+internal/audio/      malgo capture + playback, VAD, WAV
 internal/brain/      Messages API client, tools, prompt, history, tool loop
 internal/bridge/     Hammerspoon HTTP client
 internal/config/     .env + environment
-internal/speech/     `say`
+internal/speech/     Kokoro neural TTS (sherpa-onnx) + `say` fallback
 internal/state/      shared state store
 internal/stt/        whisper-server supervisor + client
 internal/tray/       menu bar

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -116,9 +117,14 @@ func setup(t *testing.T, responses ...string) (*brain.Brain, *fakeClaude, *fakeH
 	return b, fc, hs
 }
 
+// A tool call with no spoken sentence: forces the full two-call loop.
 const openChromeToolUse = `{"id":"msg_1","model":"test-model","stop_reason":"tool_use","content":[
-	{"type":"text","text":"Opening Chrome."},
 	{"type":"tool_use","id":"toolu_1","name":"open_app","input":{"name":"Google Chrome","screen":"left"}}]}`
+
+// The same call with the reply written alongside it: eligible for the fast path.
+const openChromeWithReply = `{"id":"msg_1","model":"test-model","stop_reason":"tool_use","content":[
+	{"type":"tool_use","id":"toolu_1","name":"open_app","input":{"name":"Google Chrome","screen":"left"}},
+	{"type":"tool_use","id":"toolu_2","name":"reply","input":{"text":"Chrome is on the left monitor."}}]}`
 
 const doneText = `{"id":"msg_2","model":"test-model","stop_reason":"end_turn","content":[
 	{"type":"text","text":"Chrome is on the **left** monitor."}]}`
@@ -134,10 +140,17 @@ func TestToolLoop(t *testing.T) {
 		t.Errorf("reply = %q (markdown should be stripped)", reply)
 	}
 
-	// The bridge saw the context lookups, then exactly the tool Claude chose.
-	want := []string{"list_screens {}", "list_windows {}", `open_app {"name":"Google Chrome","screen":"left"}`}
-	if got := hs.actions(); strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("bridge calls:\n got %q\nwant %q", got, want)
+	// The bridge saw both context lookups (run concurrently, so in either
+	// order), then exactly the tool Claude chose.
+	got := hs.actions()
+	if len(got) != 3 {
+		t.Fatalf("bridge calls = %q", got)
+	}
+	lookups := []string{got[0], got[1]}
+	sort.Strings(lookups)
+	if lookups[0] != "list_screens {}" || lookups[1] != "list_windows {}" ||
+		got[2] != `open_app {"name":"Google Chrome","screen":"left"}` {
+		t.Errorf("bridge calls = %q", got)
 	}
 
 	if len(fc.requests) != 2 {
@@ -161,7 +174,7 @@ func TestToolLoop(t *testing.T) {
 		t.Fatalf("second request has %d messages, want 3", len(second.Messages))
 	}
 	echo := second.Messages[1]
-	if echo.Role != "assistant" || echo.Content[1].Type != "tool_use" || echo.Content[1].ID != "toolu_1" {
+	if echo.Role != "assistant" || echo.Content[0].Type != "tool_use" || echo.Content[0].ID != "toolu_1" {
 		t.Errorf("assistant turn not echoed: %+v", echo)
 	}
 	result := second.Messages[2].Content[0]
@@ -255,5 +268,39 @@ func TestToolSchemasAreValidJSON(t *testing.T) {
 			t.Errorf("duplicate tool %s", tool.Name)
 		}
 		seen[tool.Name] = true
+	}
+}
+
+func TestFastPathSkipsSecondCall(t *testing.T) {
+	b, fc, hs := setup(t, openChromeWithReply)
+	reply, err := b.Handle(context.Background(), "open chrome on the left monitor")
+	if err != nil || reply != "Chrome is on the left monitor." {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+	if len(fc.requests) != 1 {
+		t.Errorf("claude calls = %d, want 1", len(fc.requests))
+	}
+	if got := hs.actions(); got[len(got)-1] != `open_app {"name":"Google Chrome","screen":"left"}` {
+		t.Errorf("action not executed, or reply leaked to the bridge: %q", got)
+	}
+}
+
+func TestFastPathNotTakenOnError(t *testing.T) {
+	b, fc, _ := setup(t,
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"quit_app","input":{"name":"Spotfy"}},{"type":"tool_use","id":"r","name":"reply","input":{"text":"Spotify is closed."}}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Spotify isn't running."}]}`)
+	reply, _ := b.Handle(context.Background(), "quit spotfy")
+	if len(fc.requests) != 2 || reply != "Spotify isn't running." {
+		t.Errorf("a failed action must go back to Claude: calls=%d reply=%q", len(fc.requests), reply)
+	}
+}
+
+func TestFastPathNotTakenForLookups(t *testing.T) {
+	b, fc, _ := setup(t,
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"list_windows","input":{}},{"type":"tool_use","id":"r","name":"reply","input":{"text":"Let me look."}}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Slack is on your laptop."}]}`)
+	reply, _ := b.Handle(context.Background(), "where is slack")
+	if len(fc.requests) != 2 || reply != "Slack is on your laptop." {
+		t.Errorf("lookup results must go back to Claude: calls=%d reply=%q", len(fc.requests), reply)
 	}
 }

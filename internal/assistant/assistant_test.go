@@ -11,6 +11,7 @@ import (
 
 	"github.com/arjunrebel/arjunjarvis/internal/audio"
 	"github.com/arjunrebel/arjunjarvis/internal/state"
+	"github.com/arjunrebel/arjunjarvis/internal/wake"
 )
 
 type fakeBrain struct{ commands []string }
@@ -46,6 +47,7 @@ func newTest(t *testing.T) (*Assistant, *fakeBrain, *fakeSpeaker, *time.Time) {
 	a := &Assistant{
 		Brain: fb, Speaker: fs, State: store,
 		Log:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Wake:       wake.NewMatcher("hey"),
 		SampleRate: 16000,
 		FollowUp:   6 * time.Second,
 		Now:        func() time.Time { return clock },
@@ -62,12 +64,13 @@ func TestWakeGateAndFollowUp(t *testing.T) {
 		heard   string
 		acted   bool
 	}{
-		{0, "Open Chrome.", false},                            // no wake word
-		{0, "Jarvis, open Chrome on the left monitor.", true}, // wake word
-		{3 * time.Second, "Now make it full screen.", true},   // within follow-up window
-		{3 * time.Second, " Thank you.", false},               // hallucination, even in window
-		{7 * time.Second, "Close Slack.", false},              // window expired
-		{0, "Close Slack, Jarvis.", true},                     // wake word at end
+		{0, "Open Chrome.", false},                          // no wake word
+		{0, "Hey, open Chrome on the left monitor.", true},  // wake word
+		{3 * time.Second, "Now make it full screen.", true}, // within follow-up window
+		{3 * time.Second, " Thank you.", false},             // hallucination, even in window
+		{7 * time.Second, "Close Slack.", false},            // window expired
+		{0, "I told him hey, close Slack.", false},          // "hey" only counts first
+		{0, "Hey close Slack.", true},                       // wake word again
 	}
 	for i, s := range steps {
 		*clock = clock.Add(s.advance)
@@ -75,7 +78,7 @@ func TestWakeGateAndFollowUp(t *testing.T) {
 			t.Errorf("step %d %q: acted=%v want %v", i, s.heard, got, s.acted)
 		}
 	}
-	want := []string{"open Chrome on the left monitor", "Now make it full screen.", "Close Slack"}
+	want := []string{"open Chrome on the left monitor", "Now make it full screen.", "close Slack"}
 	if len(fb.commands) != len(want) {
 		t.Fatalf("commands = %q", fb.commands)
 	}
@@ -97,9 +100,16 @@ func TestWakeGateAndFollowUp(t *testing.T) {
 func TestWakeWordAloneOpensWindow(t *testing.T) {
 	a, fb, fs, clock := newTest(t)
 	ctx := context.Background()
-	a.HandleTranscript(ctx, "Hey Jarvis.")
-	if len(fs.said) != 1 || fs.said[0] != "Yes?" || len(fb.commands) != 0 {
-		t.Fatalf("said=%q commands=%q", fs.said, fb.commands)
+	acked := 0
+	a.Ack = func(context.Context) {
+		acked++
+		if a.State.Get().Mode != state.Speaking {
+			t.Error("mic should be gated during the chime")
+		}
+	}
+	a.HandleTranscript(ctx, "Hey.")
+	if acked != 1 || len(fs.said) != 0 || len(fb.commands) != 0 {
+		t.Fatalf("acked=%d said=%q commands=%q", acked, fs.said, fb.commands)
 	}
 	*clock = clock.Add(2 * time.Second)
 	a.HandleTranscript(ctx, "Play some music.")
@@ -120,7 +130,7 @@ func TestWakeWordToggleOff(t *testing.T) {
 func TestVoiceRepliesOff(t *testing.T) {
 	a, _, fs, _ := newTest(t)
 	a.State.Update(func(s *state.Snapshot) { s.VoiceReplies = false })
-	a.HandleTranscript(context.Background(), "Jarvis, mute.")
+	a.HandleTranscript(context.Background(), "Hey, mute.")
 	if len(fs.said) != 0 {
 		t.Fatalf("spoke with voice replies off: %q", fs.said)
 	}
@@ -131,7 +141,7 @@ func TestVoiceRepliesOff(t *testing.T) {
 // arriving while the assistant is busy is discarded.
 func TestPipeline(t *testing.T) {
 	a, fb, _, _ := newTest(t)
-	a.STT = fakeSTT{"Jarvis, open Chrome."}
+	a.STT = fakeSTT{"Hey, open Chrome."}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 

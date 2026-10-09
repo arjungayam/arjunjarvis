@@ -31,7 +31,7 @@ func TestWhisperServerRoundTrip(t *testing.T) {
 	}
 	wav := filepath.Join(t.TempDir(), "cmd.wav")
 	if out, err := exec.Command("say", "-v", "Daniel", "-o", wav, "--data-format=LEI16@16000",
-		"Jarvis, open Chrome on the left monitor.").CombinedOutput(); err != nil {
+		"Hey, open Chrome on the left monitor.").CombinedOutput(); err != nil {
 		t.Fatalf("say: %v %s", err, out)
 	}
 	audio, err := os.ReadFile(wav)
@@ -53,7 +53,7 @@ func TestWhisperServerRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("transcript %q in %s", text, time.Since(start).Round(time.Millisecond))
-	cmd, found := wake.Extract(wake.Clean(text))
+	cmd, found := wake.NewMatcher("hey").Extract(wake.Clean(text))
 	if !found || !strings.Contains(strings.ToLower(cmd), "chrome") {
 		t.Errorf("wake extraction from %q gave (%q, %v)", text, cmd, found)
 	}

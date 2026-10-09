@@ -117,7 +117,7 @@ func (a *Assistant) HandleTranscript(ctx context.Context, transcript string) boo
 		return false
 	}
 
-	cmd, found := wake.Extract(text)
+	cmd, found := a.Wake.Extract(text)
 	inFollowUp := a.now().Before(a.followUntil)
 	switch {
 	case found:
@@ -130,9 +130,14 @@ func (a *Assistant) HandleTranscript(ctx context.Context, transcript string) boo
 	}
 
 	if cmd == "" {
-		// Just "Jarvis": acknowledge and open the follow-up window.
+		// Just the wake word: acknowledge and open the follow-up window.
 		a.Log.Info("wake word only")
-		a.speak(ctx, "Yes?")
+		if a.Ack != nil {
+			a.State.SetMode(state.Speaking) // keep the mic closed during the chime
+			a.Ack(ctx)
+		} else {
+			a.speak(ctx, "Yes?")
+		}
 		a.State.SetMode(state.Listening)
 		a.followUntil = a.now().Add(a.FollowUp)
 		return true

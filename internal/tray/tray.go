@@ -4,7 +4,9 @@ package tray
 
 import (
 	"context"
+	"fmt"
 	"runtime"
+	"strings"
 
 	"fyne.io/systray"
 
@@ -30,10 +32,10 @@ var titles = map[string]string{
 // Shutdown is symmetric: "Quit" in the menu calls cancel, which makes work
 // return; when work returns for any reason (Ctrl+C, error) we call
 // systray.Quit, which makes systray.Run return here.
-func Run(ctx context.Context, store *state.Store, cancel context.CancelFunc, work func() error) error {
+func Run(ctx context.Context, store *state.Store, wakeWord string, cancel context.CancelFunc, work func() error) error {
 	done := make(chan error, 1)
 	systray.Run(func() {
-		m := newMenu()
+		m := newMenu(wakeWord)
 		go m.loop(ctx, store, cancel)
 		go func() {
 			done <- work()
@@ -48,18 +50,18 @@ type menu struct {
 	status, pause, wake, voice, quit *systray.MenuItem
 }
 
-func newMenu() *menu {
+func newMenu(wakeWord string) *menu {
 	systray.SetTitle(titles["listening"])
-	systray.SetTooltip("Jarvis")
+	systray.SetTooltip("Assistant")
 	m := &menu{}
-	m.status = systray.AddMenuItem("Jarvis is starting…", "")
+	m.status = systray.AddMenuItem("Starting…", "")
 	m.status.Disable()
 	systray.AddSeparator()
 	m.pause = systray.AddMenuItemCheckbox("Pause listening", "Stop using the microphone", false)
-	m.wake = systray.AddMenuItemCheckbox("Require \"Jarvis\"", "Only act on sentences containing the wake word", true)
+	m.wake = systray.AddMenuItemCheckbox(fmt.Sprintf("Require \"%s\"", wakeWord), "Only act on sentences that use the wake word", true)
 	m.voice = systray.AddMenuItemCheckbox("Voice replies", "Speak replies out loud", true)
 	systray.AddSeparator()
-	m.quit = systray.AddMenuItem("Quit Jarvis", "")
+	m.quit = systray.AddMenuItem("Quit", "")
 	return m
 }
 
@@ -91,8 +93,8 @@ func (m *menu) loop(ctx context.Context, store *state.Store, cancel context.Canc
 func (m *menu) render(s state.Snapshot) {
 	label := s.Label()
 	systray.SetTitle(titles[label])
-	systray.SetTooltip("Jarvis: " + label)
-	m.status.SetTitle("Jarvis is " + label)
+	systray.SetTooltip("Assistant: " + label)
+	m.status.SetTitle(strings.ToUpper(label[:1]) + label[1:])
 	setChecked(m.pause, s.Paused)
 	setChecked(m.wake, s.WakeWord)
 	setChecked(m.voice, s.VoiceReplies)

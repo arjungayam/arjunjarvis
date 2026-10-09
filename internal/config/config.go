@@ -23,7 +23,10 @@ type Config struct {
 	APIBase string // ANTHROPIC_BASE_URL, default https://api.anthropic.com
 	Model   string // JARVIS_MODEL
 
-	Voice string // JARVIS_VOICE, a `say -v` voice name
+	TTS       string  // JARVIS_TTS: "kokoro" (neural, local) or "say" (macOS)
+	Voice     string  // JARVIS_VOICE: Kokoro voice (af_heart) or `say -v` name
+	Speed     float32 // JARVIS_SPEED: Kokoro speaking rate, 1.0 = normal
+	KokoroDir string  // KOKORO_DIR: extracted kokoro-multi-lang-v1_0 model
 
 	WhisperBin    string // WHISPER_SERVER_BIN, path to whisper.cpp's whisper-server
 	WhisperModel  string // WHISPER_MODEL, path to a ggml model file
@@ -34,13 +37,16 @@ type Config struct {
 	TokenPath string // JARVIS_TOKEN_PATH
 
 	FollowUp time.Duration // JARVIS_FOLLOWUP, window after a reply where no wake word is needed
+	Silence  time.Duration // JARVIS_SILENCE, pause that ends an utterance
+	WakeWord string        // JARVIS_WAKE_WORD: "hey" (start of sentence) or a name like "jarvis" (anywhere)
 }
 
 // Defaults.
 const (
-	DefaultModel   = "claude-haiku-4-5-20251001"
-	DefaultVoice   = "Daniel" // en_GB
-	DefaultAPIBase = "https://api.anthropic.com"
+	DefaultModel       = "claude-haiku-4-5-20251001"
+	DefaultKokoroVoice = "af_heart"
+	DefaultSayVoice    = "Daniel" // en_GB
+	DefaultAPIBase     = "https://api.anthropic.com"
 )
 
 // Load reads envFile (if it exists), falls back to the process environment
@@ -71,7 +77,9 @@ func Load(envFile string) (Config, error) {
 		APIKey:        get("ANTHROPIC_API_KEY", ""),
 		APIBase:       strings.TrimRight(get("ANTHROPIC_BASE_URL", DefaultAPIBase), "/"),
 		Model:         get("JARVIS_MODEL", DefaultModel),
-		Voice:         get("JARVIS_VOICE", DefaultVoice),
+		TTS:           get("JARVIS_TTS", "kokoro"),
+		KokoroDir:     expandHome(get("KOKORO_DIR", filepath.Join(home, "models/kokoro/kokoro-multi-lang-v1_0")), home),
+		WakeWord:      get("JARVIS_WAKE_WORD", "hey"),
 		WhisperBin:    expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
 		WhisperModel:  expandHome(get("WHISPER_MODEL", ""), home),
 		WhisperPrompt: get("WHISPER_PROMPT", ""),
@@ -79,7 +87,21 @@ func Load(envFile string) (Config, error) {
 		TokenPath:     expandHome(get("JARVIS_TOKEN_PATH", filepath.Join(home, ".jarvis_token")), home),
 	}
 
+	def := DefaultKokoroVoice
+	if c.TTS == "say" {
+		def = DefaultSayVoice
+	}
+	c.Voice = get("JARVIS_VOICE", def)
+
 	var err error
+	speed, err := strconv.ParseFloat(get("JARVIS_SPEED", "1.1"), 32)
+	if err != nil {
+		return Config{}, fmt.Errorf("JARVIS_SPEED: %w", err)
+	}
+	c.Speed = float32(speed)
+	if c.Silence, err = time.ParseDuration(get("JARVIS_SILENCE", "600ms")); err != nil {
+		return Config{}, fmt.Errorf("JARVIS_SILENCE: %w", err)
+	}
 	if c.WhisperPort, err = strconv.Atoi(get("WHISPER_PORT", "8178")); err != nil {
 		return Config{}, fmt.Errorf("WHISPER_PORT: %w", err)
 	}

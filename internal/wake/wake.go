@@ -8,9 +8,35 @@ import (
 	"unicode"
 )
 
-// wakeRe matches "Jarvis" anywhere, with an optional "hey"/"ok" in front,
-// plus the spellings Whisper commonly produces for it.
-var wakeRe = regexp.MustCompile(`(?i)\b(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:jarvis|jarviss|jervis|javis|jarvas|jarves|jarbis|jar vis)\b`)
+// Matcher finds a wake word in a transcript and strips it out.
+//
+// A name like "jarvis" is matched anywhere in the sentence ("Open Chrome,
+// Jarvis"). A bare "hey" is far too common in conversation for that, so it
+// only counts as the first word of an utterance ("Hey, open Chrome").
+type Matcher struct {
+	Word      string // as configured, for display
+	re        *regexp.Regexp
+	startOnly bool
+}
+
+// NewMatcher returns a matcher for word; "" means "hey".
+func NewMatcher(word string) *Matcher {
+	w := strings.ToLower(strings.TrimSpace(word))
+	switch w {
+	case "", "hey":
+		// Whisper writes the greeting several ways. Longer forms first:
+		// alternation is leftmost-first, and "hey there" must win over "hey".
+		return &Matcher{Word: "hey", startOnly: true,
+			re: regexp.MustCompile(`(?i)^[\s"'“]*(?:hey there|heya|hey|hay|hi)\b`)}
+	case "jarvis":
+		// The name plus the spellings Whisper commonly produces for it.
+		return &Matcher{Word: "Jarvis",
+			re: regexp.MustCompile(`(?i)\b(?:(?:hey|hi|ok|okay|yo)[\s,]+)?(?:jarvis|jarviss|jervis|javis|jarvas|jarves|jarbis|jar vis)\b`)}
+	default:
+		return &Matcher{Word: word,
+			re: regexp.MustCompile(`(?i)\b(?:(?:hey|hi|ok|okay|yo)[\s,]+)?` + regexp.QuoteMeta(w) + `\b`)}
+	}
+}
 
 var (
 	repeatedPunct = regexp.MustCompile(`([,;:])(?:\s*[,;:])+`)
@@ -21,17 +47,23 @@ var (
 const edgePunct = " \t\n,.;:!?-–—\"'"
 
 // Extract reports whether the transcript contains the wake word and returns
-// the command with the wake word removed:
+// the command with the wake word removed. With "hey":
 //
-//	"Jarvis, open Chrome on the left monitor."  -> "open Chrome on the left monitor", true
-//	"Open Chrome, Jarvis."                      -> "Open Chrome", true
-//	"Hey Jarvis."                               -> "", true   (wake word alone)
-//	"open Chrome"                               -> "open Chrome", false
-func Extract(transcript string) (command string, found bool) {
-	if !wakeRe.MatchString(transcript) {
+//	"Hey, open Chrome on the left monitor."  -> "open Chrome on the left monitor", true
+//	"Hey."                                    -> "", true   (wake word alone)
+//	"Open Chrome, hey."                       -> "Open Chrome, hey", false
+//
+// With "jarvis": "Open Chrome, Jarvis." -> "Open Chrome", true.
+func (m *Matcher) Extract(transcript string) (command string, found bool) {
+	if !m.re.MatchString(transcript) {
 		return strings.Trim(transcript, edgePunct), false
 	}
-	s := wakeRe.ReplaceAllString(transcript, " ")
+	var s string
+	if m.startOnly {
+		s = transcript[m.re.FindStringIndex(transcript)[1]:]
+	} else {
+		s = m.re.ReplaceAllString(transcript, " ")
+	}
 	s = repeatedPunct.ReplaceAllString(s, "$1")
 	s = strings.Join(strings.Fields(s), " ")
 	s = spaceBefore.ReplaceAllString(s, "$1")

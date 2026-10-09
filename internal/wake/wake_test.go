@@ -2,7 +2,48 @@ package wake
 
 import "testing"
 
-func TestExtract(t *testing.T) {
+func TestExtractHey(t *testing.T) {
+	m := NewMatcher("")
+	cases := []struct {
+		in    string
+		cmd   string
+		found bool
+	}{
+		{"Hey, open Chrome on the left monitor.", "open Chrome on the left monitor", true},
+		{" hey open chrome", "open chrome", true},
+		{"Hey there, mute.", "mute", true},
+		{"Heya, next song.", "next song", true},
+		{"Hi, close Slack.", "close Slack", true},
+		{"Hay, open Safari.", "open Safari", true},
+		{"\"Hey, mute.\"", "mute", true},
+		{"Hey.", "", true},
+		{"Hey!", "", true},
+		{"Open Chrome, hey.", "Open Chrome, hey", false},  // only at the start
+		{"I said hey to him", "I said hey to him", false}, // mid-sentence
+		{"Heyday was great", "Heyday was great", false},   // word boundary
+		{"Highlight this", "Highlight this", false},       // "hi" is a whole word only
+		{"Open Chrome.", "Open Chrome", false},
+	}
+	for _, c := range cases {
+		cmd, found := m.Extract(c.in)
+		if cmd != c.cmd || found != c.found {
+			t.Errorf("Extract(%q) = (%q, %v), want (%q, %v)", c.in, cmd, found, c.cmd, c.found)
+		}
+	}
+}
+
+func TestExtractCustomWord(t *testing.T) {
+	m := NewMatcher("Computer")
+	if cmd, ok := m.Extract("Open Chrome, computer."); !ok || cmd != "Open Chrome" {
+		t.Errorf("got (%q, %v)", cmd, ok)
+	}
+	if _, ok := m.Extract("Hey, open Chrome."); ok {
+		t.Error("custom word should not match hey")
+	}
+}
+
+func TestExtractJarvis(t *testing.T) {
+	m := NewMatcher("jarvis")
 	cases := []struct {
 		in    string
 		cmd   string
@@ -24,7 +65,7 @@ func TestExtract(t *testing.T) {
 		{"", "", false},
 	}
 	for _, c := range cases {
-		cmd, found := Extract(c.in)
+		cmd, found := m.Extract(c.in)
 		if cmd != c.cmd || found != c.found {
 			t.Errorf("Extract(%q) = (%q, %v), want (%q, %v)", c.in, cmd, found, c.cmd, c.found)
 		}

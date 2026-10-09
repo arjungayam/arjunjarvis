@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -55,13 +56,7 @@ func New(llm LLM, exec Executor, model string) *Brain {
 func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	turn := Turn{At: b.Now(), Command: command}
 
-	// Live context. Failures here are not fatal: Claude can still answer, and
-	// will see the bridge error itself if it tries a tool.
-	screens, err := b.Exec.Call(ctx, "list_screens", nil)
-	if err != nil {
-		b.Log.Warn("list_screens failed", "err", err)
-	}
-	windows, _ := b.Exec.Call(ctx, "list_windows", nil)
+	screens, windows := b.liveContext(ctx)
 
 	req := &Request{
 		Model:     b.Model,
@@ -97,11 +92,33 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 		// depend on each other ("open Chrome, then move Slack beside it"), so
 		// parallelism here would be a bug, not a speedup.
 		var results []Block
+		var replied string
+		allOK, onlyActions := true, true
 		for _, blk := range resp.Content {
 			if blk.Type != "tool_use" {
 				continue
 			}
-			results = append(results, b.runTool(ctx, blk, &turn))
+			if blk.Name == ReplyTool {
+				replied = replyText(blk.Input)
+				results = append(results, Block{Type: "tool_result", ToolUseID: blk.ID, Content: "spoken"})
+				continue
+			}
+			res := b.runTool(ctx, blk, &turn)
+			results = append(results, res)
+			allOK = allOK && !res.IsError
+			onlyActions = onlyActions && !readOnlyTools[blk.Name]
+		}
+
+		// Fast path: Claude calls the reply tool in the same message as its
+		// actions, so once every action has succeeded the spoken sentence is
+		// already correct and the second round trip (~0.5-1s) can be skipped.
+		// Failures, and lookups whose results Claude still has to read, fall
+		// through to the normal loop.
+		if replied != "" && allOK && onlyActions {
+			b.Log.Debug("fast path: reply sent alongside the actions")
+			turn.Reply = replied
+			b.History.Add(turn)
+			return turn.Reply, nil
 		}
 		req.Messages = append(req.Messages, Message{Role: "user", Content: results})
 	}
@@ -109,6 +126,40 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	turn.Reply = "Sorry, that took too many steps."
 	b.History.Add(turn)
 	return turn.Reply, nil
+}
+
+// replyText extracts the sentence from a reply tool call.
+func replyText(input json.RawMessage) string {
+	var in struct {
+		Text string `json:"text"`
+	}
+	_ = json.Unmarshal(input, &in)
+	return spokenText([]Block{{Type: "text", Text: in.Text}})
+}
+
+// readOnlyTools return information Claude must read before it can answer.
+var readOnlyTools = map[string]bool{"list_screens": true, "list_windows": true, "list_tabs": true}
+
+// liveContext fetches the display layout and window list concurrently; they
+// are independent bridge calls, so this costs one round trip instead of two.
+// Failures are not fatal: Claude can still answer, and will see the bridge
+// error itself if it tries a tool.
+func (b *Brain) liveContext(ctx context.Context) (screens, windows json.RawMessage) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		var err error
+		if screens, err = b.Exec.Call(ctx, "list_screens", nil); err != nil {
+			b.Log.Warn("list_screens failed", "err", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		windows, _ = b.Exec.Call(ctx, "list_windows", nil)
+	}()
+	wg.Wait() // each goroutine writes only its own variable; Wait publishes both
+	return screens, windows
 }
 
 func (b *Brain) runTool(ctx context.Context, blk Block, turn *Turn) Block {
