@@ -35,7 +35,7 @@ flowchart LR
 
 ## Setup
 
-Requirements: macOS on Apple Silicon or Intel, Go 1.24+, Homebrew.
+Requirements: macOS on Apple Silicon or Intel, Go 1.26+, Homebrew.
 
 ```sh
 git clone https://github.com/arjunrebel/arjunjarvis && cd arjunjarvis
