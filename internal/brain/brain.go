@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/arjunrebel/arjunjarvis/internal/shortcuts"
 )
 
 // LLM is the part of the Claude client the brain needs (fakeable in tests).
@@ -46,6 +48,10 @@ type Brain struct {
 	Screen bool
 	// Effort is output_config.effort for models that take it ("" = omit).
 	Effort string
+	// Shortcuts, if set, are the user's own commands: described to Claude
+	// with every command and writable through the save_shortcut tool.
+	Shortcuts *shortcuts.Store
+
 	// Announce speaks a confirmation after successful actions too
 	// (JARVIS_ANNOUNCE=true). Off by default: the user sees what happened.
 	Announce bool
@@ -88,10 +94,27 @@ func takesEffort(model string) bool { return SupportsScreen(model) }
 
 // tools is the tool list for this brain's model.
 func (b *Brain) tools() []Tool {
-	if !b.Screen {
-		return Tools
+	tools := append([]Tool{}, Tools...)
+	if b.Shortcuts != nil {
+		tools = append(tools, ShortcutTools...)
 	}
-	return append(append([]Tool{}, Tools...), ScreenTools...)
+	if b.Screen {
+		tools = append(tools, ScreenTools...)
+	}
+	return tools
+}
+
+// shortcutContext lists the user's shortcuts for this command.
+func (b *Brain) shortcutContext() string {
+	if b.Shortcuts == nil {
+		return ""
+	}
+	list, err := b.Shortcuts.List()
+	if err != nil {
+		b.Log.Warn("shortcuts unreadable", "err", err)
+		return ""
+	}
+	return shortcuts.Describe(list)
 }
 
 // Handle runs one command to completion and returns the sentence to speak.
@@ -105,7 +128,7 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 
 	// The context and (on screen-capable models) a screenshot ride along with
 	// the command, which saves screen tasks a round trip just to look.
-	content := []Block{{Type: "text", Text: "<context>\n" + buildContext(turn.At, live, b.History.Recent()) + "</context>"}}
+	content := []Block{{Type: "text", Text: "<context>\n" + buildContext(turn.At, live, b.History.Recent(), b.shortcutContext()) + "</context>"}}
 	if live.Shot != nil {
 		content = append(content, Block{Type: "text", Text: "Screenshot of the display with the focused window:"}, *live.Shot)
 	}
@@ -211,6 +234,12 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 				// A screenshot must go back to Claude; a click or key sent
 				// with reply means Claude is sure of the outcome.
 				onlyActions = onlyActions && !screenImageActions[blk.Name] && blk.Name != "cursor_position"
+				continue
+			}
+			if blk.Name == SaveShortcutTool {
+				res := b.saveShortcut(blk, &turn)
+				results = append(results, res)
+				allOK = allOK && !res.IsError
 				continue
 			}
 			if blk.Name == UseScreenTool {
@@ -334,6 +363,25 @@ func (b *Brain) runTool(ctx context.Context, blk Block, turn *Turn) Block {
 	turn.Actions = append(turn.Actions, Action{
 		Tool: blk.Name, Input: compact(input), Result: truncate(res.Content, maxHistoryResult), Failed: res.IsError,
 	})
+	return res
+}
+
+// saveShortcut runs the save_shortcut tool locally.
+func (b *Brain) saveShortcut(blk Block, turn *Turn) Block {
+	res := Block{Type: "tool_result", ToolUseID: blk.ID, Content: "saved"}
+	var sc shortcuts.Shortcut
+	err := json.Unmarshal(blk.Input, &sc)
+	if err == nil && b.Shortcuts == nil {
+		err = errors.New("shortcuts are not available")
+	}
+	if err == nil {
+		err = b.Shortcuts.Save(sc)
+	}
+	if err != nil {
+		res.IsError, res.Content = true, err.Error()
+	}
+	b.Log.Info("tool", "name", blk.Name, "input", compact(blk.Input), "ok", err == nil)
+	turn.Actions = append(turn.Actions, Action{Tool: blk.Name, Input: compact(blk.Input), Result: res.Content, Failed: res.IsError})
 	return res
 }
 

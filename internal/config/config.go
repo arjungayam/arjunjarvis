@@ -1,12 +1,18 @@
-// Package config loads Jarvis settings from an optional .env file and the
-// environment. The .env file wins: it is this project's explicit config, while
-// the environment can carry unrelated values (for example an ANTHROPIC_API_KEY
-// exported globally for another tool). Environment variables fill in whatever
-// the file leaves unset.
+// Package config loads Jarvis settings. Sources, highest precedence first:
+//
+//  1. a .env file (developer checkouts)
+//  2. settings.json in Application Support (written by the settings window)
+//  3. the keychain, for the API key only
+//  4. the environment
+//  5. defaults
+//
+// Files beat the environment because the environment can carry unrelated
+// values (for example an ANTHROPIC_API_KEY exported globally for another tool).
 package config
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,6 +21,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/arjunrebel/arjunjarvis/internal/keychain"
+	"github.com/arjunrebel/arjunjarvis/internal/setup"
 )
 
 // Config is everything Jarvis needs at runtime.
@@ -56,7 +65,11 @@ const (
 // Load reads envFile (if it exists), falls back to the process environment
 // for unset keys, and returns a Config with defaults filled in.
 func Load(envFile string) (Config, error) {
-	vals := map[string]string{}
+	paths := setup.Default()
+	vals, err := LoadSettings(paths.Settings)
+	if err != nil {
+		return Config{}, err
+	}
 	if envFile != "" {
 		fileVals, err := ParseEnvFile(envFile)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -64,6 +77,11 @@ func Load(envFile string) (Config, error) {
 		}
 		for k, v := range fileVals {
 			vals[k] = v
+		}
+	}
+	if vals["ANTHROPIC_API_KEY"] == "" {
+		if key, err := keychain.APIKey(); err == nil {
+			vals["ANTHROPIC_API_KEY"] = key
 		}
 	}
 	get := func(key, def string) string {
@@ -82,17 +100,17 @@ func Load(envFile string) (Config, error) {
 		APIBase:       strings.TrimRight(get("ANTHROPIC_BASE_URL", DefaultAPIBase), "/"),
 		Model:         get("JARVIS_MODEL", DefaultModel),
 		TTS:           get("JARVIS_TTS", "kokoro"),
-		KokoroDir:     expandHome(get("KOKORO_DIR", filepath.Join(home, "models/kokoro/kokoro-multi-lang-v1_0")), home),
+		KokoroDir:     expandHome(get("KOKORO_DIR", paths.KokoroDir), home),
 		WakeWord:      get("JARVIS_WAKE_WORD", "hey"),
 		BargeIn:       get("JARVIS_BARGE_IN", "true") == "true",
 		AEC:           get("JARVIS_AEC", "true") == "true",
 		Announce:      get("JARVIS_ANNOUNCE", "false") == "true",
 		Vocab:         splitList(get("JARVIS_VOCAB", "")),
-		WhisperBin:    expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
-		WhisperModel:  expandHome(get("WHISPER_MODEL", ""), home),
+		WhisperBin:    expandHome(get("WHISPER_SERVER_BIN", paths.WhisperServer), home),
+		WhisperModel:  expandHome(get("WHISPER_MODEL", paths.WhisperModel), home),
 		WhisperPrompt: get("WHISPER_PROMPT", ""),
 		BridgeURL:     get("JARVIS_BRIDGE_URL", "http://127.0.0.1:8765"),
-		TokenPath:     expandHome(get("JARVIS_TOKEN_PATH", filepath.Join(home, ".jarvis_token")), home),
+		TokenPath:     expandHome(get("JARVIS_TOKEN_PATH", paths.Token), home),
 	}
 
 	def := DefaultKokoroVoice
@@ -101,7 +119,6 @@ func Load(envFile string) (Config, error) {
 	}
 	c.Voice = get("JARVIS_VOICE", def)
 
-	var err error
 	speed, err := strconv.ParseFloat(get("JARVIS_SPEED", "1.1"), 32)
 	if err != nil {
 		return Config{}, fmt.Errorf("JARVIS_SPEED: %w", err)
@@ -117,6 +134,49 @@ func Load(envFile string) (Config, error) {
 		return Config{}, fmt.Errorf("JARVIS_FOLLOWUP: %w", err)
 	}
 	return c, nil
+}
+
+// LoadSettings reads settings.json: the same KEY=value names as .env, as a
+// JSON object. A missing file is an empty map.
+func LoadSettings(path string) (map[string]string, error) {
+	vals := map[string]string{}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return vals, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &vals); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return vals, nil
+}
+
+// SaveSettings writes settings.json atomically. Empty values are dropped so
+// the default applies.
+func SaveSettings(path string, vals map[string]string) error {
+	clean := map[string]string{}
+	for k, v := range vals {
+		if k == "ANTHROPIC_API_KEY" {
+			continue // the key lives in the keychain, never in this file
+		}
+		if v = strings.TrimSpace(v); v != "" {
+			clean[k] = v
+		}
+	}
+	b, err := json.MarshalIndent(clean, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // ReadToken returns the bridge token with surrounding whitespace removed.

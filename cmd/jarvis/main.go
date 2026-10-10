@@ -11,10 +11,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,10 +30,13 @@ import (
 	"github.com/arjunrebel/arjunjarvis/internal/brain"
 	"github.com/arjunrebel/arjunjarvis/internal/bridge"
 	"github.com/arjunrebel/arjunjarvis/internal/config"
+	"github.com/arjunrebel/arjunjarvis/internal/setup"
+	"github.com/arjunrebel/arjunjarvis/internal/shortcuts"
 	"github.com/arjunrebel/arjunjarvis/internal/speech"
 	"github.com/arjunrebel/arjunjarvis/internal/state"
 	"github.com/arjunrebel/arjunjarvis/internal/stt"
 	"github.com/arjunrebel/arjunjarvis/internal/tray"
+	"github.com/arjunrebel/arjunjarvis/internal/ui"
 	"github.com/arjunrebel/arjunjarvis/internal/wake"
 )
 
@@ -36,7 +44,12 @@ import (
 type options struct {
 	text, mute, noTray, verbose bool
 	envFile, say, voice         string
+	settings                    string
 }
+
+// restart is set when settings changed: main re-executes itself once run
+// has shut everything down (whisper-server, audio), so new settings apply.
+var restart atomic.Bool
 
 func main() {
 	var o options
@@ -47,16 +60,42 @@ func main() {
 	flag.BoolVar(&o.verbose, "v", false, "debug logging")
 	flag.StringVar(&o.say, "say", "", "speak this text with the configured voice and exit (try voices)")
 	flag.StringVar(&o.voice, "voice", "", "override JARVIS_VOICE")
+	flag.StringVar(&o.settings, "settings", "", "open the settings window on a tab (setup, shortcuts, settings) and exit when it closes")
 	flag.Parse()
+
+	if o.settings != "" {
+		ui.LaunchAtLogin, ui.SetLaunchAtLogin = launchAtLoginHooks()
+		if err := ui.Run(o.settings); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	level := slog.LevelInfo
 	if o.verbose {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	out := io.Writer(os.Stderr)
+	if setup.InApp() {
+		// Launched from Finder there is no terminal; keep a log file instead.
+		home, _ := os.UserHomeDir()
+		if f, err := os.OpenFile(filepath.Join(home, "Library", "Logs", "Jarvis.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			out = f
+		}
+	}
+	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
-	if err := run(o, log); err != nil && !errors.Is(err, context.Canceled) {
+	err := run(o, log)
+	if restart.Load() {
+		log.Info("settings changed; restarting")
+		exe, _ := os.Executable()
+		if xerr := syscall.Exec(exe, os.Args, os.Environ()); xerr != nil {
+			log.Error("restart failed", "err", xerr)
+		}
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
@@ -106,8 +145,37 @@ func run(o options, log *slog.Logger) error {
 		return speaker.Say(ctx, o.say)
 	}
 
+	paths := setup.Default()
+	settings := &settingsWindow{log: log}
+	store := state.New(state.Snapshot{WakeWord: true, VoiceReplies: !o.mute})
+
+	if !o.text {
+		// Restart when the settings window saves (or a new API key lands).
+		go watchSettings(ctx, paths.Settings, func() { restart.Store(true); cancel() })
+
+		// First run, or something broke: open setup and wait for it.
+		if why := notReady(ctx, cfg); why != "" {
+			log.Info("setup needed", "why", why)
+			return tray.Run(ctx, store, cfg.WakeWord, cancel, settings.Open, func() error {
+				settings.Open("setup")
+				for {
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-time.After(2 * time.Second):
+					}
+					if c, err := config.Load(o.envFile); err == nil && notReady(ctx, c) == "" {
+						restart.Store(true) // start for real with the finished setup
+						cancel()
+						return nil
+					}
+				}
+			})
+		}
+	}
+
 	if cfg.APIKey == "" {
-		return errors.New("ANTHROPIC_API_KEY is not set (put it in .env)")
+		return errors.New("no API key: open Settings, or put ANTHROPIC_API_KEY in .env")
 	}
 	token, err := cfg.ReadToken()
 	if err != nil {
@@ -117,7 +185,7 @@ func run(o options, log *slog.Logger) error {
 	b := brain.New(brain.NewClaude(cfg.APIBase, cfg.APIKey), bridge.New(cfg.BridgeURL, token), cfg.Model)
 	b.Log = log
 	b.Announce = cfg.Announce
-	store := state.New(state.Snapshot{WakeWord: true, VoiceReplies: !o.mute})
+	b.Shortcuts = &shortcuts.Store{Path: paths.Shortcuts}
 	vadCfg := audio.DefaultVADConfig()
 	vadCfg.Hangover = cfg.Silence
 	asst := &assistant.Assistant{
@@ -141,7 +209,87 @@ func run(o options, log *slog.Logger) error {
 	if o.noTray {
 		return voice()
 	}
-	return tray.Run(ctx, store, asst.Wake.Word, cancel, voice)
+	return tray.Run(ctx, store, asst.Wake.Word, cancel, settings.Open, voice)
+}
+
+// notReady says what's missing before Jarvis can listen, or "".
+func notReady(ctx context.Context, cfg config.Config) string {
+	if cfg.APIKey == "" {
+		return "no API key"
+	}
+	if _, err := os.Stat(cfg.WhisperModel); err != nil {
+		return "speech recognition model missing"
+	}
+	if _, err := os.Stat(filepath.Join(cfg.KokoroDir, "voices.bin")); err != nil && cfg.TTS == "kokoro" {
+		return "voice model missing"
+	}
+	token, err := cfg.ReadToken()
+	if err != nil {
+		return "no bridge token"
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := bridge.New(cfg.BridgeURL, token).Call(cctx, "list_screens", nil); err != nil {
+		return "Hammerspoon bridge not answering"
+	}
+	return ""
+}
+
+// settingsWindow runs the settings UI as a child process (`jarvis
+// -settings tab`), at most one at a time.
+type settingsWindow struct {
+	log *slog.Logger
+	mu  sync.Mutex
+	cmd *exec.Cmd
+}
+
+func (s *settingsWindow) Open(tab string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cmd != nil {
+		return // already open
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		s.log.Error("open settings", "err", err)
+		return
+	}
+	cmd := exec.Command(exe, "-settings", tab)
+	if err := cmd.Start(); err != nil {
+		s.log.Error("open settings", "err", err)
+		return
+	}
+	s.cmd = cmd
+	go func() {
+		_ = cmd.Wait()
+		s.mu.Lock()
+		s.cmd = nil
+		s.mu.Unlock()
+	}()
+}
+
+// watchSettings calls changed once when settings.json's modification time
+// moves (the settings window saved, or a new API key was stored).
+func watchSettings(ctx context.Context, path string, changed func()) {
+	stamp := func() time.Time {
+		fi, err := os.Stat(path)
+		if err != nil {
+			return time.Time{}
+		}
+		return fi.ModTime()
+	}
+	last := stamp()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		if now := stamp(); !now.Equal(last) {
+			changed()
+			return
+		}
+	}
 }
 
 // runVoice starts whisper-server and the three pipeline goroutines (see
@@ -293,4 +441,10 @@ func vocabularyPrompt(ctx context.Context, exec brain.Executor, extra []string) 
 		add(w)
 	}
 	return strings.Join(words, ", ") + "."
+}
+
+// launchAtLoginHooks connects the settings window's toggle to setup's
+// LaunchAgent helpers.
+func launchAtLoginHooks() (func() bool, func(bool) error) {
+	return func() bool { return false }, func(bool) error { return errors.New("available in Jarvis.app") }
 }

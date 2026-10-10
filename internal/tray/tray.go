@@ -32,10 +32,11 @@ var titles = map[string]string{
 // Shutdown is symmetric: "Quit" in the menu calls cancel, which makes work
 // return; when work returns for any reason (Ctrl+C, error) we call
 // systray.Quit, which makes systray.Run return here.
-func Run(ctx context.Context, store *state.Store, wakeWord string, cancel context.CancelFunc, work func() error) error {
+func Run(ctx context.Context, store *state.Store, wakeWord string, cancel context.CancelFunc, openSettings func(tab string), work func() error) error {
 	done := make(chan error, 1)
 	systray.Run(func() {
 		m := newMenu(wakeWord)
+		m.openSettings = openSettings
 		go m.loop(ctx, store, cancel)
 		go func() {
 			done <- work()
@@ -48,6 +49,8 @@ func Run(ctx context.Context, store *state.Store, wakeWord string, cancel contex
 
 type menu struct {
 	status, pause, wake, voice, quit *systray.MenuItem
+	shortcuts, settings              *systray.MenuItem
+	openSettings                     func(tab string)
 }
 
 func newMenu(wakeWord string) *menu {
@@ -60,6 +63,9 @@ func newMenu(wakeWord string) *menu {
 	m.pause = systray.AddMenuItemCheckbox("Pause listening", "Stop using the microphone", false)
 	m.wake = systray.AddMenuItemCheckbox(fmt.Sprintf("Require \"%s\"", wakeWord), "Only act on sentences that use the wake word", true)
 	m.voice = systray.AddMenuItemCheckbox("Voice replies", "Speak replies out loud", true)
+	systray.AddSeparator()
+	m.shortcuts = systray.AddMenuItem("Shortcuts…", "Your own voice commands")
+	m.settings = systray.AddMenuItem("Settings…", "Setup, voice, wake word")
 	systray.AddSeparator()
 	m.quit = systray.AddMenuItem("Quit", "")
 	return m
@@ -83,6 +89,14 @@ func (m *menu) loop(ctx context.Context, store *state.Store, cancel context.Canc
 			store.Update(func(s *state.Snapshot) { s.WakeWord = !s.WakeWord })
 		case <-m.voice.ClickedCh:
 			store.Update(func(s *state.Snapshot) { s.VoiceReplies = !s.VoiceReplies })
+		case <-m.shortcuts.ClickedCh:
+			if m.openSettings != nil {
+				m.openSettings("shortcuts")
+			}
+		case <-m.settings.ClickedCh:
+			if m.openSettings != nil {
+				m.openSettings("settings")
+			}
 		case <-m.quit.ClickedCh:
 			cancel()
 			return

@@ -1,0 +1,315 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f7; --card: #fff; --text: #1d1d1f; --muted: #6e6e73; --line: #e3e3e8;
+    --accent: #0a66ff; --ok: #1f9d55; --warn: #c27c0e; --bad: #d93025;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1e; --card: #2c2c2e; --text: #f2f2f7; --muted: #a1a1a6; --line: #3a3a3c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; background: var(--bg); color: var(--text); }
+  nav { display: flex; gap: 4px; padding: 14px 20px 0; }
+  nav button { border: 0; background: none; color: var(--muted); font: inherit; font-weight: 600; padding: 7px 12px; border-radius: 7px; cursor: pointer; }
+  nav button.on { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+  main { padding: 16px 20px 24px; }
+  section { display: none; } section.on { display: block; }
+  h1 { font-size: 20px; margin: 4px 0 2px; }
+  p.lead { color: var(--muted); margin: 0 0 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 12px; }
+  .row { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--line); }
+  .row:first-child { border-top: 0; }
+  .row .text { flex: 1; min-width: 0; }
+  .row .title { font-weight: 600; }
+  .row .sub { color: var(--muted); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--line); flex: none; }
+  .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+  button.btn { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; white-space: nowrap; }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.btn:disabled { opacity: .5; cursor: default; }
+  input[type=text], input[type=password], select, textarea {
+    font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; width: 100%;
+  }
+  textarea { resize: vertical; min-height: 54px; }
+  label.field { display: block; margin: 0 0 4px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: 170px 1fr; gap: 10px 14px; align-items: center; padding: 14px; }
+  .grid .hint { grid-column: 2; color: var(--muted); margin-top: -6px; }
+  .bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: 6px; }
+  .bar > div { height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+  .msg { color: var(--bad); margin-top: 4px; }
+  .msg.good { color: var(--ok); }
+  .sc { padding: 12px 14px; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px 12px; }
+  .sc:first-child { border-top: 0; }
+  .sc .do { grid-column: 1 / 3; }
+  .sc .side { grid-row: 1 / 3; grid-column: 3; display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+  .empty { padding: 20px; text-align: center; color: var(--muted); }
+  .footer { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; }
+  .muted { color: var(--muted); }
+  code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<nav>
+  <button data-tab="setup">Setup</button>
+  <button data-tab="shortcuts">Shortcuts</button>
+  <button data-tab="settings">Settings</button>
+</nav>
+<main>
+
+<section id="setup">
+  <h1>Set up Jarvis</h1>
+  <p class="lead">Four things and you're done. Jarvis starts listening as soon as everything is green.</p>
+  <div class="card">
+    <div class="row">
+      <div class="dot" id="key-dot"></div>
+      <div class="text">
+        <div class="title">Anthropic API key</div>
+        <div class="sub" id="key-sub">Jarvis uses Claude to understand you. Get a key at <code>console.anthropic.com</code> → API Keys.</div>
+        <div style="display:flex; gap:8px; margin-top:8px" id="key-form">
+          <input type="password" id="key" placeholder="sk-ant-…" autocomplete="off">
+          <button class="btn primary" id="key-save">Save</button>
+        </div>
+        <div class="msg" id="key-msg"></div>
+      </div>
+    </div>
+    <div class="row">
+      <div class="dot" id="models-dot"></div>
+      <div class="text">
+        <div class="title">Speech models</div>
+        <div class="sub" id="models-sub">Speech recognition and the voice run on your Mac. About 850 MB, downloaded once.</div>
+        <div class="bar" id="models-bar" hidden><div></div></div>
+        <div class="msg" id="models-msg"></div>
+      </div>
+      <button class="btn" id="models-go">Download</button>
+    </div>
+    <div class="row">
+      <div class="dot" id="hs-dot"></div>
+      <div class="text">
+        <div class="title">Hammerspoon</div>
+        <div class="sub" id="hs-sub">A free helper app Jarvis uses to move windows and use the screen.</div>
+        <div class="bar" id="hs-bar" hidden><div></div></div>
+        <div class="msg" id="hs-msg"></div>
+      </div>
+      <button class="btn" id="hs-go">Install</button>
+    </div>
+    <div class="row">
+      <div class="dot" id="perm-dot"></div>
+      <div class="text">
+        <div class="title">Permissions</div>
+        <div class="sub" id="perm-sub">Hammerspoon needs Accessibility (to move windows and click) and Screen Recording (to see the screen). Jarvis asks for the Microphone the first time it listens.</div>
+        <div style="display:flex; gap:8px; margin-top:8px; flex-wrap: wrap">
+          <button class="btn" data-pane="accessibility">Open Accessibility</button>
+          <button class="btn" data-pane="screen">Open Screen Recording</button>
+          <button class="btn" data-pane="microphone">Open Microphone</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <div class="text">
+        <div class="title">Start Jarvis when you log in</div>
+        <div class="sub" id="login-sub">So it's always listening for "hey".</div>
+      </div>
+      <input type="checkbox" id="login">
+    </div>
+  </div>
+  <div class="footer">
+    <span class="muted" id="ready-text"></span>
+    <button class="btn primary" id="setup-done" disabled>Done</button>
+  </div>
+</section>
+
+<section id="shortcuts">
+  <h1>Shortcuts</h1>
+  <p class="lead">Your own commands. Say the name (or any phrase) and Jarvis does the rest. Describe what to do in plain words, like you'd tell a person. You can also say <i>"hey, save that as work mode"</i> after any command.</p>
+  <div class="card" id="sc-list"></div>
+  <div class="footer">
+    <button class="btn" id="sc-add">Add shortcut</button>
+    <span><span class="msg good" id="sc-msg"></span> <button class="btn primary" id="sc-save">Save</button></span>
+  </div>
+</section>
+
+<section id="settings">
+  <h1>Settings</h1>
+  <p class="lead">Changes apply right after you save (Jarvis restarts itself in a second).</p>
+  <div class="card">
+    <div class="grid">
+      <label class="field" for="voice">Voice</label>
+      <div style="display:flex; gap:8px"><select id="voice"></select><button class="btn" id="preview">Preview</button></div>
+      <label class="field" for="speed">Speaking speed</label>
+      <div style="display:flex; gap:10px; align-items:center"><input type="range" id="speed" min="0.8" max="1.4" step="0.05" style="flex:1"><span id="speed-v" class="muted"></span></div>
+      <label class="field" for="wake">Wake word</label>
+      <input type="text" id="wake" placeholder="hey">
+      <div class="hint">"hey" works only as the first word. A name like "jarvis" works anywhere in a sentence.</div>
+      <label class="field" for="silence">Pause that ends a command</label>
+      <select id="silence"><option value="400ms">Short (0.4 s)</option><option value="600ms">Normal (0.6 s)</option><option value="900ms">Long (0.9 s)</option></select>
+      <label class="field" for="announce">Confirm actions out loud</label>
+      <div><input type="checkbox" id="announce"> <span class="muted">Off: Jarvis only speaks to answer, ask, or report a problem.</span></div>
+      <label class="field" for="aec">Echo cancellation</label>
+      <div><input type="checkbox" id="aec"> <span class="muted">Lets you talk over Jarvis to interrupt it.</span></div>
+      <label class="field" for="model">Claude model</label>
+      <select id="model">
+        <option value="claude-haiku-5-5">Haiku 5.5 (fastest, cheapest)</option>
+        <option value="claude-sonnet-5-5">Sonnet 5.5 (smarter, slower)</option>
+      </select>
+    </div>
+  </div>
+  <div class="footer">
+    <span class="msg good" id="set-msg"></span>
+    <button class="btn primary" id="set-save">Save</button>
+  </div>
+</section>
+
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const call = (name, ...args) => window["jarvis_" + name](...args);
+
+// Tabs
+function show(tab) {
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === tab));
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => show(b.dataset.tab));
+show({{TAB}} || "setup");
+
+// Setup
+function dot(id, cls) { $(id).className = "dot " + (cls || ""); }
+function bar(id, p) {
+  const el = $(id);
+  if (!p || !p.running) { el.hidden = true; return; }
+  el.hidden = false;
+  el.firstElementChild.style.width = p.total > 0 ? (100 * p.done / p.total).toFixed(1) + "%" : "30%";
+}
+function mb(n) { return (n / 1e6).toFixed(0) + " MB"; }
+
+async function refresh() {
+  const s = await call("status");
+  dot("key-dot", s.apiKey ? "ok" : "bad");
+  if (s.apiKey) $("key-sub").textContent = "Saved in your keychain: " + s.apiKey + ". Paste a new one to replace it.";
+
+  const mp = await call("modelsProgress");
+  bar("models-bar", mp);
+  if (mp.error) $("models-msg").textContent = mp.error;
+  if (s.modelsReady) { dot("models-dot", "ok"); $("models-go").hidden = true; $("models-sub").textContent = "Downloaded."; }
+  else if (mp.running) { dot("models-dot", "warn"); $("models-go").disabled = true;
+    $("models-sub").textContent = "Downloading " + mp.item + "… " + (mp.total > 0 ? mb(mp.done) + " of " + mb(mp.total) : mb(mp.done)); }
+  else { dot("models-dot", "bad"); $("models-go").disabled = false; }
+
+  const hp = await call("hammerspoonProgress");
+  bar("hs-bar", hp);
+  if (hp.error) $("hs-msg").textContent = hp.error;
+  const hs = s.hammerspoon;
+  if (hs.Running) { dot("hs-dot", "ok"); $("hs-go").hidden = true; $("hs-sub").textContent = "Installed and running."; }
+  else if (hp.running) { dot("hs-dot", "warn"); $("hs-go").disabled = true; $("hs-sub").textContent = hp.item ? hp.item + "…" : "Installing…"; }
+  else {
+    dot("hs-dot", "bad"); $("hs-go").disabled = false; $("hs-go").hidden = false;
+    $("hs-go").textContent = !hs.Installed ? "Install" : !hs.Configured ? "Set up" : "Start";
+    if (hs.Installed && hs.Configured) $("hs-sub").textContent = "Installed but not answering. Start it, and allow Accessibility if macOS asks.";
+  }
+
+  const p = s.permissions;
+  if (!p) dot("perm-dot", "");
+  else if (p.accessibility && p.screen_recording !== false) { dot("perm-dot", "ok"); $("perm-sub").textContent = "Hammerspoon has Accessibility and Screen Recording. Jarvis asks for the Microphone the first time it listens."; }
+  else {
+    dot("perm-dot", "bad");
+    const missing = [!p.accessibility && "Accessibility", p.screen_recording === false && "Screen Recording"].filter(Boolean).join(" and ");
+    $("perm-sub").textContent = "Turn on Hammerspoon under " + missing + " (then quit and reopen Hammerspoon).";
+  }
+
+  $("login").checked = s.launchAtLogin;
+  $("login").disabled = !s.inApp;
+  if (!s.inApp) $("login-sub").textContent = "Available when running Jarvis.app.";
+
+  const ready = s.apiKey && s.modelsReady && hs.Running && p && p.accessibility;
+  $("setup-done").disabled = !ready;
+  $("ready-text").textContent = ready ? "All set. Say \"hey\" and a command." : "";
+}
+$("key-save").onclick = async () => {
+  $("key-msg").className = "msg"; $("key-msg").textContent = "Checking…";
+  try { await call("saveAPIKey", $("key").value); $("key").value = ""; $("key-msg").className = "msg good"; $("key-msg").textContent = "Saved."; }
+  catch (e) { $("key-msg").textContent = String(e.message || e); }
+  refresh();
+};
+$("models-go").onclick = async () => { $("models-msg").textContent = ""; await call("downloadModels"); refresh(); };
+$("hs-go").onclick = async () => { $("hs-msg").textContent = ""; await call("installHammerspoon"); refresh(); };
+document.querySelectorAll("[data-pane]").forEach(b => b.onclick = () => call("openPrivacy", b.dataset.pane));
+$("login").onchange = async (e) => { try { await call("setLaunchAtLogin", e.target.checked); } catch (err) { alert(err); } refresh(); };
+$("setup-done").onclick = () => call("close");
+refresh();
+setInterval(refresh, 1500);
+
+// Shortcuts
+let shortcuts = [];
+function renderShortcuts() {
+  const list = $("sc-list");
+  list.innerHTML = "";
+  if (!shortcuts.length) { list.innerHTML = '<div class="empty">No shortcuts yet. Add one, or say "hey, save that as …" after a command.</div>'; return; }
+  shortcuts.forEach((sc, i) => {
+    const el = document.createElement("div");
+    el.className = "sc";
+    el.innerHTML = `
+      <div><label class="field">Name</label><input type="text" data-k="name" placeholder="work mode"></div>
+      <div><label class="field">Also triggered by</label><input type="text" data-k="phrases" placeholder="start work, let's work"></div>
+      <div class="side"><label><input type="checkbox" data-k="on"> On</label><button class="btn" data-del>Delete</button></div>
+      <div class="do"><label class="field">What to do</label><textarea data-k="do" placeholder="Put Slack and Messages side by side on the left monitor, open my Gmail, and set the volume to 20."></textarea></div>`;
+    el.querySelector('[data-k=name]').value = sc.name || "";
+    el.querySelector('[data-k=phrases]').value = (sc.phrases || []).join(", ");
+    el.querySelector('[data-k=do]').value = sc.do || "";
+    el.querySelector('[data-k=on]').checked = !sc.off;
+    el.querySelectorAll("[data-k]").forEach(inp => inp.oninput = inp.onchange = () => {
+      const k = inp.dataset.k;
+      if (k === "phrases") sc.phrases = inp.value.split(",").map(s => s.trim()).filter(Boolean);
+      else if (k === "on") sc.off = !inp.checked;
+      else sc[k] = inp.value;
+      $("sc-msg").textContent = "";
+    });
+    el.querySelector("[data-del]").onclick = () => { shortcuts.splice(i, 1); renderShortcuts(); };
+    list.appendChild(el);
+  });
+}
+async function loadShortcuts() { shortcuts = await call("shortcuts"); renderShortcuts(); }
+$("sc-add").onclick = () => { shortcuts.push({ name: "", phrases: [], do: "" }); renderShortcuts(); };
+$("sc-save").onclick = async () => {
+  const incomplete = shortcuts.filter(s => !(s.name || "").trim() || !(s.do || "").trim()).length;
+  try { await call("saveShortcuts", shortcuts); await loadShortcuts();
+    $("sc-msg").textContent = incomplete ? "Saved (skipped " + incomplete + " without a name or instructions)." : "Saved. Try it now."; }
+  catch (e) { $("sc-msg").className = "msg"; $("sc-msg").textContent = String(e.message || e); }
+};
+loadShortcuts();
+
+// Settings
+let values = {};
+async function loadSettings() {
+  const s = await call("settings");
+  values = s.values || {};
+  $("voice").innerHTML = s.voices.map(v => `<option>${v}</option>`).join("");
+  $("voice").value = values.JARVIS_VOICE || "af_heart";
+  $("speed").value = values.JARVIS_SPEED || "1.1";
+  $("speed-v").textContent = $("speed").value + "×";
+  $("wake").value = values.JARVIS_WAKE_WORD || "";
+  $("silence").value = values.JARVIS_SILENCE || "600ms";
+  $("announce").checked = values.JARVIS_ANNOUNCE === "true";
+  $("aec").checked = values.JARVIS_AEC !== "false";
+  $("model").value = values.JARVIS_MODEL || "claude-haiku-5-5";
+}
+$("speed").oninput = () => $("speed-v").textContent = $("speed").value + "×";
+$("preview").onclick = () => call("previewVoice", $("voice").value, $("speed").value);
+$("set-save").onclick = async () => {
+  Object.assign(values, {
+    JARVIS_VOICE: $("voice").value, JARVIS_SPEED: $("speed").value, JARVIS_WAKE_WORD: $("wake").value.trim(),
+    JARVIS_SILENCE: $("silence").value, JARVIS_ANNOUNCE: String($("announce").checked),
+    JARVIS_AEC: String($("aec").checked), JARVIS_MODEL: $("model").value,
+  });
+  try { await call("saveSettings", values); $("set-msg").textContent = "Saved."; }
+  catch (e) { $("set-msg").className = "msg"; $("set-msg").textContent = String(e.message || e); }
+};
+loadSettings();
+</script>
+</body>
+</html>

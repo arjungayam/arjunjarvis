@@ -22,6 +22,21 @@ const ReplyTool = "reply"
 // brain forwards them to the bridge's "computer" action.
 var ComputerToolset = Tool{Type: "computer_toolset_20260801"}
 
+// SaveShortcutTool is handled by the brain: it adds a user shortcut.
+const SaveShortcutTool = "save_shortcut"
+
+// ShortcutTools are offered when the brain has a shortcut store.
+var ShortcutTools = []Tool{{
+	Name: SaveShortcutTool,
+	Description: "Save a voice shortcut the user can trigger later by saying its name or one of its phrases. " +
+		"Use it when the user asks to make, save or remember a shortcut, e.g. \"save that as work mode\" (then write `do` from the recent command it refers to).",
+	InputSchema: schema(`{"type":"object","properties":{
+		"name":{"type":"string","description":"Short name the user will say, e.g. work mode"},
+		"phrases":{"type":"array","items":{"type":"string"},"description":"Other ways to say it (optional)"},
+		"do":{"type":"string","description":"What to do, in plain words a future you can follow without context, e.g. \"Put Slack and Messages in split screen on the left monitor and set the volume to 20.\""}
+	},"required":["name","do"]}`),
+}}
+
 // UseScreenTool picks which display the computer toolset sees.
 const UseScreenTool = "use_screen"
 

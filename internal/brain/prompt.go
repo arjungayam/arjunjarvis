@@ -51,9 +51,13 @@ func buildSystemPrompt(screen bool) string {
 // windows, recent commands. It goes in the user message, not the system
 // prompt, so the system prompt and tools stay byte-identical across
 // commands and are served from the prompt cache.
-func buildContext(now time.Time, live liveContext, history []Turn) string {
+func buildContext(now time.Time, live liveContext, history []Turn, userShortcuts string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Current time: %s", now.Format("Mon Jan 2 15:04"))
+	if userShortcuts != "" {
+		b.WriteString("\n\nThe user's shortcuts. When the command is one of these (by name or phrase, allowing for transcription errors), do what it says:\n")
+		b.WriteString(userShortcuts)
+	}
 
 	var sys struct {
 		DefaultBrowser string `json:"default_browser"`

@@ -451,6 +451,17 @@ local function resolveBrowser(spec)
   return defaultBrowser()
 end
 
+-- Permission state for the settings window's checklist. Asking never
+-- prompts; the window has buttons that open the right System Settings pane.
+function actions.permissions()
+  local screen = nil
+  if hs.screenRecordingState then
+    local ok, v = pcall(hs.screenRecordingState, false)
+    if ok then screen = v end
+  end
+  return { accessibility = hs.accessibilityState(false), screen_recording = screen }
+end
+
 -- Facts the assistant should always know, fetched with every command.
 function actions.system_info()
   local front = hs.application.frontmostApplication()

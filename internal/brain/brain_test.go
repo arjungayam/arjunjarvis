@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/arjunrebel/arjunjarvis/internal/brain"
 	"github.com/arjunrebel/arjunjarvis/internal/bridge"
+	"github.com/arjunrebel/arjunjarvis/internal/shortcuts"
 )
 
 // fakeHammerspoon mimics hammerspoon/jarvis.lua and records every action.
@@ -540,5 +542,35 @@ func TestNoBlindInputAfterAppChange(t *testing.T) {
 	}
 	if !strings.Contains(fc.bodies[1], "Not executed: open_app changed the screen") {
 		t.Errorf("refused input needs an explanation:\n%s", fc.bodies[1])
+	}
+}
+
+func TestShortcutsInContextAndSavedByVoice(t *testing.T) {
+	b, fc, hs := setupModel(t, "claude-haiku-5-5",
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"s","name":"save_shortcut","input":{"name":"bedtime","phrases":["good night"],"do":"Set the volume to 10 and quit Slack."}}]}`,
+		doneText)
+	store := &shortcuts.Store{Path: filepath.Join(t.TempDir(), "shortcuts.json")}
+	store.Save(shortcuts.Shortcut{Name: "work mode", Do: "Open Slack."})
+	b.Shortcuts = store
+
+	b.Handle(context.Background(), "save that as bedtime")
+	if !strings.Contains(promptOf(fc.requests[0]), `"work mode": Open Slack.`) {
+		t.Errorf("shortcuts missing from context:\n%s", promptOf(fc.requests[0]))
+	}
+	if !strings.Contains(fc.bodies[0], `"name":"save_shortcut"`) {
+		t.Errorf("save_shortcut tool not offered")
+	}
+	list, _ := store.List()
+	if len(list) != 2 || list[1].Name != "bedtime" || list[1].Phrases[0] != "good night" {
+		t.Errorf("shortcut not saved: %+v", list)
+	}
+	for _, a := range hs.actions() {
+		if strings.HasPrefix(a, "save_shortcut") {
+			t.Errorf("save_shortcut must not go to the bridge")
+		}
+	}
+	b.Handle(context.Background(), "good night")
+	if !strings.Contains(promptOf(fc.requests[1]), `"bedtime" / "good night": Set the volume to 10 and quit Slack.`) {
+		t.Errorf("new shortcut not in the next command's context")
 	}
 }
