@@ -35,6 +35,18 @@ It needs an Apple Silicon Mac (M1 or newer) and macOS 14 or later. On first run,
 - **Hammerspoon**, the free automation app that moves windows, clicks and types. Setup installs it into /Applications if it's missing. It adds two lines to `~/.hammerspoon/init.lua`, appending and never overwriting, and starts it.
 - **Permissions:** Microphone for Jarvis; Accessibility and Screen & System Audio Recording for Hammerspoon.
 
+The setup window opens by itself until everything is green, and Jarvis starts listening as soon as it is. Later, the menu bar icon has **Shortcuts…** and **Settings…** (voice, speed, wake word, spoken confirmations, echo cancellation, model, start at login). Saving settings restarts Jarvis in a couple of seconds. Logs go to `~/Library/Logs/Jarvis.log`.
+
+### Shortcuts
+
+A shortcut is a name, optional extra phrases, and what to do in plain words:
+
+| Name | Also triggered by | What to do |
+|---|---|---|
+| work mode | start work | Put Slack and Messages side by side on the left monitor and set the volume to 20. |
+
+Say "hey, work mode" and Claude carries it out with the same tools as any command, so a shortcut can do anything Jarvis can. Shortcuts are re-read for every command, so edits apply immediately. You can also make one by voice right after a command: "hey, save that as work mode". They're stored in `~/Library/Application Support/Jarvis/shortcuts.json`.
+
 ## Features
 
 - **Local speech-to-text.** whisper.cpp runs as a supervised `whisper-server` subprocess, so the model loads once. A typical command transcribes in about 50 ms on Apple Silicon with `base.en`.

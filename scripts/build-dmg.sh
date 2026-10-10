@@ -36,10 +36,15 @@ TXT
 
 rm -f build/Jarvis.dmg
 if ! hdiutil create -volname Jarvis -srcfolder "$stage" -fs HFS+ -format UDZO -ov build/Jarvis.dmg >/dev/null; then
-  # `hdiutil create` sometimes fails with "Resource busy" (seen while the
-  # app was running); building a hybrid image and compressing it works.
+  # `hdiutil create -srcfolder` sometimes fails with "Resource busy". Do it
+  # by hand: empty read-write image, copy with ditto (keeps the signature
+  # intact, unlike makehybrid), detach, compress.
   raw="$(mktemp -u).dmg"
-  hdiutil makehybrid -hfs -hfs-volume-name Jarvis -o "$raw" "$stage" >/dev/null
+  mb=$(( $(du -sm "$stage" | cut -f1) + 40 ))
+  hdiutil create -size "${mb}m" -fs HFS+ -volname Jarvis -type UDIF -layout NONE "$raw" >/dev/null
+  mnt="$(hdiutil attach -nobrowse -noverify "$raw" | grep -o '/Volumes/.*')"
+  ditto "$stage" "$mnt"
+  hdiutil detach "$mnt" -quiet
   hdiutil convert "$raw" -format UDZO -o build/Jarvis.dmg -ov >/dev/null
   rm -f "$raw"
 fi
