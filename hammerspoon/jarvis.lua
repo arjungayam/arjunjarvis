@@ -348,6 +348,8 @@ function actions.list_windows(args)
   return out
 end
 
+local browserFor -- defined with BROWSERS below
+
 function actions.open_app(args)
   local name = args.name or args.app
   if not name or name == "" then error("open_app needs a name") end
@@ -362,7 +364,11 @@ function actions.open_app(args)
   end
   if not launched then error("could not launch " .. name) end
 
-  if not screen and not position then return { launched = name } end
+  if not screen and not position then
+    local b = browserFor(name)
+    if not b then return { launched = name } end
+    position = "full" -- browsers always fill the screen
+  end
 
   -- Apps take a moment to create their first window. Respond immediately and
   -- place the window once it exists (up to 10s).
@@ -499,6 +505,38 @@ local function launchWindow(b, url)
   end
 end
 
+-- browserFor returns the BROWSERS entry for an app name or bundle id, if any.
+browserFor = function(name)
+  local key = tostring(name or ""):lower()
+  for _, b in ipairs(BROWSERS) do
+    if key == b.name:lower() or key == b.bundle:lower() then return b end
+    for _, k in ipairs(b.keys) do if key == k then return b end end
+  end
+  return nil
+end
+
+-- fillBrowser makes the browser's front window fill its screen once it
+-- exists, unless it is already full screen (or in Split View) or a profile
+-- picker. Browser windows default to a floating size; the user wants them
+-- to fill the screen.
+local function fillBrowser(b)
+  local win
+  waitFor(function()
+    local app = findApp(b.name) or hs.application.get(b.bundle)
+    win = app and (app:focusedWindow() or app:mainWindow())
+    return win ~= nil and win:isStandard()
+  end, 0.1, 6, function(found)
+    if not found or win:isFullScreen() then return end
+    if (win:title() or ""):find("using", 1, true) then return end -- "Who's using Chrome?"
+    local f, sf = win:frame(), win:screen():frame()
+    if math.abs(f.x - sf.x) < 4 and math.abs(f.y - sf.y) < 4 and math.abs(f.w - sf.w) < 4 and math.abs(f.h - sf.h) < 4 then
+      return
+    end
+    local ok, err = pcall(place, win, nil, "full")
+    if not ok then M.log.e("fillBrowser failed: " .. tostring(err)) end
+  end)
+end
+
 pumpOpenQueue = function()
   if M.openBusy or #M.openQueue == 0 then return end
   M.openBusy = true
@@ -522,7 +560,9 @@ pumpOpenQueue = function()
   end, 0.1, 10, function(found)
     if not found then
       M.log.w("open_url: no new window for " .. job.url)
-    elseif job.screen or job.position then
+    else
+      -- No placement asked for: fill the screen anyway (the user doesn't
+      -- want browser windows floating).
       local placed, perr = pcall(place, win, job.screen, job.position or "full")
       if not placed then M.log.e("open_url place failed: " .. tostring(perr)) end
     end
@@ -722,6 +762,7 @@ function actions.open_url(args)
   if not wantsWindow then
     -- Default: a new tab in the browser's current window.
     if not hs.urlevent.openURLWithBundle(url, b.bundle) then error("could not open " .. url) end
+    fillBrowser(b)
     return { opened = url, browser = b.name, in_new_tab = true }
   end
 
@@ -850,6 +891,8 @@ function actions.focus_app(args)
   elseif not hs.application.launchOrFocus(args.name or args.app or "") then
     error("could not focus " .. tostring(args.name or args.app))
   end
+  local b = browserFor(args.name or args.app)
+  if b then fillBrowser(b) end
   return { focused = args.name or args.app }
 end
 

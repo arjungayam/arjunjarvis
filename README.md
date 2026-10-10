@@ -35,6 +35,7 @@ flowchart LR
 - **One Claude round trip for most commands.** Claude sends the spoken reply (a `reply` tool call) in the same message as its actions. If they all succeed, that sentence is spoken immediately, skipping the usual second call.
 - **Follow-up window.** For 6 seconds after a reply you can keep talking without saying "Jarvis".
 - **Whisper hallucination filter.** Whisper sometimes outputs phrases like "Thank you." or "Thanks for watching!" for silence or noise. These are dropped.
+- **Browsers fill the screen.** Opening a site, a browser, or a new browser window makes the window fill its screen instead of floating. Windows already in full screen or Split View are left alone, and so is Chrome's profile picker.
 - **Multi-monitor aware.** Screens are numbered left to right by physical position. You can name a screen by number, `left`, `right`, `main`, `laptop`, `external`, or part of its name.
 - **Context.** Every request includes the live display layout, the front windows and the last five commands with their results. That is what makes "put it back" work: Claude restores the previous frame that `move_window` returned.
 - **Menu bar.** The icon shows the state: 🎙 listening, 👂 hearing, 💭 thinking, 🗣 speaking, ⏸ paused. The menu has toggles for pause, wake word and voice replies.
