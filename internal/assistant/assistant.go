@@ -53,6 +53,9 @@ type Assistant struct {
 	// Meter must be the one the speaker reports its playback level to.
 	BargeIn bool
 	Meter   *audio.Meter
+	// AEC reports that the mic is echo-cancelled (audio.Duplex), so barge-in
+	// can fire at the normal speech threshold.
+	AEC bool
 
 	// followUntil is read and written only by the consumer goroutine
 	// (Run / HandleTranscript), so it needs no lock.

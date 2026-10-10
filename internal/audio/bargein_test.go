@@ -40,8 +40,52 @@ func TestBargeInDetectsUser(t *testing.T) {
 			break
 		}
 	}
-	if fired != 4 {
-		t.Fatalf("fired after %d frames, want 4 (5 consecutive loud frames)", fired)
+	if fired != 3 {
+		t.Fatalf("fired after %d frames, want 3 (4 consecutive loud frames)", fired)
+	}
+}
+
+func TestBargeInLoudLearningMomentDoesNotLockOut(t *testing.T) {
+	// The user was already talking during two of the learning frames. With
+	// the old max-ratio gain that made the echo look 10x louder than it is,
+	// and normal speech could no longer interrupt.
+	b := NewBargeIn(200)
+	for i := 0; i < 15; i++ {
+		mic := 0.3 * 4000
+		if i == 2 || i == 9 {
+			mic = 12000
+		}
+		b.Process(mic, 4000)
+	}
+	fired := false
+	for i := 0; i < 6 && !fired; i++ {
+		fired = b.Process(0.3*4000+3000, 4000) // echo + the user at a normal level
+	}
+	if !fired {
+		t.Fatal("a loud moment while learning locked out interruption")
+	}
+}
+
+func TestBargeInWithEchoCancellation(t *testing.T) {
+	// Duplex leaves ~-35 dB of echo; Floor 1 means plain speech-level input
+	// interrupts, and the residual echo never does.
+	rng := rand.New(rand.NewSource(3))
+	b := NewBargeIn(200)
+	b.Floor = 1
+	levels := playbackLevels(200, rng)
+	for i, p := range levels {
+		if b.Process(0.02*p*rng.Float64()+5, p) {
+			t.Fatalf("residual echo interrupted at frame %d", i)
+		}
+	}
+	fired := false
+	for _, p := range levels[:6] {
+		if fired = b.Process(450+0.02*p, p); fired {
+			break
+		}
+	}
+	if !fired {
+		t.Fatal("speech at ~2x threshold should interrupt with AEC")
 	}
 }
 
