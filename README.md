@@ -24,6 +24,17 @@ flowchart LR
     state -.renders.-> tray[Menu bar]
 ```
 
+## Install the app
+
+Download `Jarvis.dmg`, drag Jarvis into Applications, then **right-click → Open** the first time. The app is ad-hoc signed, not notarized, so a plain double-click is refused once. After that it opens normally and can start at login.
+
+It needs an Apple Silicon Mac (M1 or newer) and macOS 14 or later. On first run, setup asks for:
+
+- **An Anthropic API key.** Each user brings their own; it's stored in the macOS Keychain.
+- **The speech models** (about 850 MB, downloaded once into `~/Library/Application Support/Jarvis/models`). Downloads resume if interrupted and are checked for size; the whisper model is also checked against its SHA-256.
+- **Hammerspoon**, the free automation app that moves windows, clicks and types. Setup installs it into /Applications if it's missing. It adds two lines to `~/.hammerspoon/init.lua`, appending and never overwriting, and starts it.
+- **Permissions:** Microphone for Jarvis; Accessibility and Screen & System Audio Recording for Hammerspoon.
+
 ## Features
 
 - **Local speech-to-text.** whisper.cpp runs as a supervised `whisper-server` subprocess, so the model loads once. A typical command transcribes in about 50 ms on Apple Silicon with `base.en`.
@@ -101,6 +112,30 @@ Values in `.env` take precedence over the environment, so a globally exported `A
 | `JARVIS_FOLLOWUP` | `6s` | How long after a reply the wake word is not needed |
 
 Flags: `-text`, `-mute` (no spoken replies), `-notray` (voice mode without menu bar), `-v` (debug logs, including per-stage timings), `-say "text"` (speak and exit), `-voice name`, `-env path`.
+
+## Building the app
+
+```sh
+brew install go whisper-cpp
+make app     # build/Jarvis.app (~48 MB)
+make dmg     # build/Jarvis.dmg (~17 MB)
+```
+
+`scripts/build-app.sh` assembles a self-contained bundle:
+
+| Path | What |
+|---|---|
+| `Contents/MacOS/Jarvis` | the Go binary |
+| `Contents/MacOS/whisper-server` | brew's whisper.cpp server |
+| `Contents/MacOS/libggml-*.so` | ggml's Metal, BLAS and per-chip CPU backends |
+| `Contents/Frameworks/` | sherpa-onnx, onnxruntime, libwhisper, libggml, libomp |
+| `Contents/Resources/` | `hammerspoon/jarvis.lua`, the icon |
+
+`scripts/bundle_dylibs.py` walks each binary's `otool -L` dependencies, copies every non-system library into Frameworks, and rewrites references to `@rpath/…` with an rpath relative to the file. The build then fails if any `/opt/homebrew` or `/Users/` reference remains.
+
+ggml finds its backends at runtime, not by linking. It searches a directory compiled into libggml (brew's `Cellar/ggml/<version>/libexec`) before the executable's own directory. So the bundled copy has that string overwritten, at the same length, with a path that can't exist, and the backends next to whisper-server are always used. With `DYLD_PRINT_LIBRARIES=1`, every library the bundled whisper-server loads comes from inside the app.
+
+The bundle is signed ad hoc: inner code first, then the app. Models aren't bundled; `internal/setup` downloads them on first run. A Developer ID and notarization would remove the right-click step.
 
 ## Concurrency design
 

@@ -9,9 +9,10 @@ import (
 	"path/filepath"
 )
 
-// Paths are the files Jarvis uses. Inside Jarvis.app the binaries and the
-// bridge script come from Contents/Resources; in a source checkout they fall
-// back to the developer's locations (brew's whisper-server, ./hammerspoon).
+// Paths are the files Jarvis uses. Inside Jarvis.app, whisper-server comes
+// from Contents/MacOS and the bridge script from Contents/Resources; in a
+// source checkout they fall back to the developer's locations (brew's
+// whisper-server, ./hammerspoon).
 type Paths struct {
 	Support        string // ~/Library/Application Support/Jarvis
 	Settings       string // Support/settings.json
@@ -19,7 +20,7 @@ type Paths struct {
 	Models         string // Support/models
 	WhisperModel   string // Models/whisper/ggml-small.en.bin
 	KokoroDir      string // Models/kokoro/kokoro-multi-lang-v1_0
-	WhisperServer  string // bundled whisper-server, or "whisper-server" on $PATH
+	WhisperServer  string // Contents/MacOS/whisper-server, or "whisper-server" on $PATH
 	HammerspoonLua string // jarvis.lua to install into ~/.hammerspoon
 	Token          string // ~/.jarvis_token, shared with the bridge
 }
@@ -40,7 +41,9 @@ func Default() Paths {
 		Token:         filepath.Join(home, ".jarvis_token"),
 	}
 	if res := Resources(); res != "" {
-		p.WhisperServer = filepath.Join(res, "bin", "whisper-server")
+		// whisper-server sits next to the main binary, with the ggml
+		// backends (.so) it loads from its own directory.
+		p.WhisperServer = filepath.Join(filepath.Dir(res), "MacOS", "whisper-server")
 		p.HammerspoonLua = filepath.Join(res, "hammerspoon", "jarvis.lua")
 	}
 	return p
@@ -54,7 +57,7 @@ func Resources() string {
 	}
 	exe, _ = filepath.EvalSymlinks(exe)
 	res := filepath.Join(filepath.Dir(exe), "..", "Resources")
-	if _, err := os.Stat(filepath.Join(res, "bin")); err != nil {
+	if _, err := os.Stat(filepath.Join(res, "hammerspoon", "jarvis.lua")); err != nil {
 		return ""
 	}
 	return filepath.Clean(res)
