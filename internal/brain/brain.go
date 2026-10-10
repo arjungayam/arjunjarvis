@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -39,17 +40,55 @@ type Brain struct {
 	History   *History
 	Log       *slog.Logger
 	Now       func() time.Time
+
+	// Screen enables seeing and controlling the screen (Claude's computer
+	// toolset). New turns it on for models that support the toolset.
+	Screen bool
+	// Effort is output_config.effort for models that take it ("" = omit).
+	Effort string
+	// NoThinking sends thinking {"type": "disabled"} (Haiku 5.x): replies
+	// come back faster, which matters more here than deliberation.
+	NoThinking bool
 }
 
-// New returns a Brain with defaults.
+// New returns a Brain with defaults for model.
 func New(llm LLM, exec Executor, model string) *Brain {
-	return &Brain{
+	b := &Brain{
 		LLM: llm, Exec: exec, Model: model,
-		MaxTokens: 400, MaxSteps: 8,
+		MaxTokens: 1024, MaxSteps: 30,
 		History: NewHistory(5),
 		Log:     slog.Default(),
 		Now:     time.Now,
 	}
+	b.Screen = SupportsScreen(model)
+	if takesEffort(model) {
+		b.Effort = envOr("JARVIS_EFFORT", "low")
+		b.NoThinking = strings.HasPrefix(model, "claude-haiku-5")
+	}
+	return b
+}
+
+// SupportsScreen reports whether model accepts computer_toolset_20260801.
+// Haiku 4.5 does not; every Claude 5 model and Opus 4.8 do.
+func SupportsScreen(model string) bool {
+	for _, p := range []string{"claude-haiku-5", "claude-sonnet-5", "claude-opus-5", "claude-fable-5", "claude-mythos-5", "claude-opus-4-8"} {
+		if strings.HasPrefix(model, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// takesEffort: Claude 5 models (and Opus 4.8) accept output_config.effort;
+// Haiku 4.5 rejects it.
+func takesEffort(model string) bool { return SupportsScreen(model) }
+
+// tools is the tool list for this brain's model.
+func (b *Brain) tools() []Tool {
+	if !b.Screen {
+		return Tools
+	}
+	return append(append([]Tool{}, Tools...), ScreenTools...)
 }
 
 // Handle runs one command to completion and returns the sentence to speak.
@@ -61,13 +100,26 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	req := &Request{
 		Model:     b.Model,
 		MaxTokens: b.MaxTokens,
-		System:    buildSystemPrompt(turn.At, live, b.History.Recent()),
-		Tools:     Tools,
+		System:    buildSystemPrompt(turn.At, live, b.History.Recent(), b.Screen),
+		Tools:     b.tools(),
 		Messages: []Message{{
 			Role:    "user",
 			Content: []Block{{Type: "text", Text: command}},
 		}},
 	}
+	if b.Effort != "" {
+		req.OutputConfig = &OutputConfig{Effort: b.Effort}
+	}
+	if b.NoThinking {
+		req.Thinking = &Thinking{Type: "disabled"}
+	}
+	if b.Screen {
+		req.CacheControl = &CacheControl{Type: "ephemeral"}
+	}
+	// session ties this command's screen actions together in the bridge
+	// (which display is being looked at, the last screenshot's geometry).
+	session := fmt.Sprintf("%d", turn.At.UnixNano())
+	var lastReply string
 
 	for step := 0; step < b.MaxSteps; step++ {
 		resp, err := b.LLM.Create(ctx, req)
@@ -84,6 +136,12 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 
 		if resp.StopReason != "tool_use" {
 			turn.Reply = spokenText(resp.Content)
+			if turn.Reply == "" {
+				turn.Reply = lastReply // said everything through the reply tool
+			}
+			if turn.Reply == "" {
+				turn.Reply = "Done."
+			}
 			b.History.Add(turn)
 			return turn.Reply, nil
 		}
@@ -94,14 +152,37 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 		var results []Block
 		var replied string
 		allOK, onlyActions := true, true
+		screenFailed := false
 		for _, blk := range resp.Content {
 			if blk.Type != "tool_use" {
 				continue
 			}
 			if blk.Name == ReplyTool {
 				replied = replyText(blk.Input)
+				lastReply = replied
 				results = append(results, Block{Type: "tool_result", ToolUseID: blk.ID, Content: "spoken"})
 				continue
+			}
+			if blk.ToolsetName == "computer" {
+				// A batch of screen actions stops at the first failure:
+				// clicking on after a miss would act on the wrong thing.
+				var res Block
+				if screenFailed {
+					res = Block{Type: "tool_result", ToolUseID: blk.ID, ToolsetName: "computer", IsError: true,
+						Content: "Not executed: an earlier computer action in this turn failed."}
+				} else {
+					res = b.runComputer(ctx, blk, session, &turn)
+				}
+				screenFailed = screenFailed || res.IsError
+				results = append(results, res)
+				allOK = allOK && !res.IsError
+				// Screen actions need a look afterwards to confirm they
+				// worked, so they never take the fast path.
+				onlyActions = false
+				continue
+			}
+			if blk.Name == UseScreenTool {
+				blk.Input = withSession(blk.Input, session)
 			}
 			res := b.runTool(ctx, blk, &turn)
 			results = append(results, res)
@@ -123,7 +204,7 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 		req.Messages = append(req.Messages, Message{Role: "user", Content: results})
 	}
 
-	turn.Reply = "Sorry, that took too many steps."
+	turn.Reply = "Sorry, I couldn't finish that."
 	b.History.Add(turn)
 	return turn.Reply, nil
 }
@@ -197,6 +278,78 @@ func (b *Brain) runTool(ctx context.Context, blk Block, turn *Turn) Block {
 	return res
 }
 
+// screenImageActions return a picture rather than "OK".
+var screenImageActions = map[string]bool{"screenshot": true, "zoom": true}
+
+// runComputer forwards one computer toolset call to the bridge's "computer"
+// action and turns a screenshot into an image result.
+func (b *Brain) runComputer(ctx context.Context, blk Block, session string, turn *Turn) Block {
+	input := blk.Input
+	if len(input) == 0 {
+		input = json.RawMessage(`{}`)
+	}
+	if !screenImageActions[blk.Name] {
+		b.Log.Info("screen", "action", blk.Name, "input", string(input))
+	} else {
+		b.Log.Debug("screen", "action", blk.Name)
+	}
+	args, _ := json.Marshal(struct {
+		Action  string          `json:"action"`
+		Input   json.RawMessage `json:"input"`
+		Session string          `json:"session"`
+	}{blk.Name, input, session})
+
+	res := Block{Type: "tool_result", ToolUseID: blk.ID, ToolsetName: "computer"}
+	out, err := b.Exec.Call(ctx, "computer", args)
+	if err != nil {
+		res.IsError = true
+		res.Content = err.Error()
+		if errors.Is(err, context.Canceled) {
+			res.Content = "cancelled"
+		}
+	} else if screenImageActions[blk.Name] {
+		var img struct {
+			Image     string `json:"image"`
+			MediaType string `json:"media_type"`
+		}
+		if json.Unmarshal(out, &img) != nil || img.Image == "" {
+			res.IsError, res.Content = true, "the bridge returned no image"
+		} else {
+			res.Images = []Image{{MediaType: img.MediaType, Data: img.Image}}
+		}
+	} else {
+		var text string
+		if json.Unmarshal(out, &text) != nil {
+			text = string(out)
+		}
+		res.Content = text
+	}
+
+	// History keeps what was done, not the pixels.
+	if !screenImageActions[blk.Name] || res.IsError {
+		turn.Actions = append(turn.Actions, Action{
+			Tool: blk.Name, Input: compact(input), Result: truncate(resultText(res), 200), Failed: res.IsError,
+		})
+	}
+	return res
+}
+
+func resultText(res Block) string {
+	if len(res.Images) > 0 {
+		return "image"
+	}
+	return res.Content
+}
+
+// withSession adds "session" to a JSON object input.
+func withSession(input json.RawMessage, session string) json.RawMessage {
+	m := map[string]any{}
+	_ = json.Unmarshal(input, &m)
+	m["session"] = session
+	out, _ := json.Marshal(m)
+	return out
+}
+
 // spokenText joins the text blocks and strips anything `say` would read out
 // awkwardly.
 func spokenText(blocks []Block) string {
@@ -208,11 +361,7 @@ func spokenText(blocks []Block) string {
 	}
 	s := strings.Join(parts, " ")
 	s = strings.NewReplacer("**", "", "*", "", "`", "", "#", "").Replace(s)
-	s = strings.Join(strings.Fields(s), " ")
-	if s == "" {
-		return "Done."
-	}
-	return s
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func compact(raw json.RawMessage) string {
@@ -222,4 +371,11 @@ func compact(raw json.RawMessage) string {
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
 }

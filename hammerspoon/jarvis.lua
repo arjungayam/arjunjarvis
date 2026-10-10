@@ -895,6 +895,321 @@ function actions.media(args)
 end
 
 ---------------------------------------------------------------------------
+-- Computer use: screenshots plus mouse and keyboard, driven by Claude's
+-- computer toolset. Claude sees one display at a time and gives coordinates
+-- in the pixels of the last screenshot; we map them back to global points.
+---------------------------------------------------------------------------
+
+-- Long edge of the screenshots sent to Claude. Smaller is faster and cheaper;
+-- 1456 keeps menu-bar and tab text readable on a 1920 or Retina display.
+local SHOT_LONG_EDGE = 1456
+
+-- cu holds the per-command state: which screen Claude is looking at and the
+-- geometry of the last screenshot. A new command (session) resets it.
+local cu = { session = nil, screenId = nil, shot = nil, lastInput = 0 }
+
+local function cuScreen()
+  if cu.screenId then
+    for _, s in ipairs(hs.screen.allScreens()) do
+      if s:id() == cu.screenId then return s end
+    end
+  end
+  -- Default: the screen with the focused window, else the one under the mouse.
+  local w = hs.window.focusedWindow()
+  return (w and w:screen()) or hs.mouse.getCurrentScreen() or hs.screen.mainScreen()
+end
+
+-- shotSize scales a screen frame to fit SHOT_LONG_EDGE (never upscales).
+local function shotSize(frame)
+  local scale = math.min(1, SHOT_LONG_EDGE / math.max(frame.w, frame.h))
+  return math.floor(frame.w * scale + 0.5), math.floor(frame.h * scale + 0.5)
+end
+
+-- toPoint maps screenshot pixel coordinates to global screen points.
+local function toPoint(coord)
+  if type(coord) ~= "table" or #coord < 2 then error("coordinate must be [x, y]") end
+  local shot = cu.shot
+  if not shot then
+    local f = cuScreen():fullFrame()
+    local w, h = shotSize(f)
+    shot = { frame = f, w = w, h = h }
+  end
+  local f = shot.frame
+  local x = f.x + (tonumber(coord[1]) or 0) * f.w / shot.w
+  local y = f.y + (tonumber(coord[2]) or 0) * f.h / shot.h
+  -- Clamp inside the screen so a click on the edge stays on this display.
+  x = math.max(f.x, math.min(f.x + f.w - 1, x))
+  y = math.max(f.y, math.min(f.y + f.h - 1, y))
+  return hs.geometry.point(x, y)
+end
+
+local function encodeImage(img, w, h)
+  local sized = img:setSize({ w = w, h = h }, true)
+  local url = sized:encodeAsURLString(true, "JPEG")
+  if not url then error("could not encode screenshot") end
+  local mediaType, data = url:match("^data:([^;]+);base64,(.+)$")
+  return { image = data, media_type = mediaType, width = w, height = h }
+end
+
+-- UI needs a moment to react to a click before it's worth looking at.
+local function settle()
+  local since = hs.timer.secondsSinceEpoch() - cu.lastInput
+  if since < 0.35 then hs.timer.usleep(math.floor((0.35 - since) * 1e6)) end
+end
+
+local function screenshot()
+  settle()
+  local s = cuScreen()
+  local f = s:fullFrame()
+  local img = s:snapshot()
+  if not img then error("screen capture failed: give Hammerspoon Screen Recording permission") end
+  local w, h = shotSize(f)
+  cu.shot = { frame = f, w = w, h = h }
+  return encodeImage(img, w, h)
+end
+
+-- xdotool-style key names (what Claude uses) to Hammerspoon's.
+local KEY_NAMES = {
+  ["return"] = "return", enter = "return", kp_enter = "padenter", tab = "tab", escape = "escape", esc = "escape",
+  backspace = "delete", delete = "forwarddelete", space = "space", up = "up", down = "down", left = "left",
+  right = "right", page_up = "pageup", prior = "pageup", page_down = "pagedown", next = "pagedown",
+  home = "home", ["end"] = "end", minus = "-", plus = "=", equal = "=", comma = ",", period = ".",
+  slash = "/", backslash = "\\", semicolon = ";", apostrophe = "'", grave = "`", bracketleft = "[",
+  bracketright = "]",
+}
+-- On a Mac, "super"/"cmd"/"meta" are Command; "alt"/"option" are Option.
+local MOD_NAMES = {
+  ctrl = "ctrl", control = "ctrl", shift = "shift", alt = "alt", option = "alt", opt = "alt",
+  super = "cmd", cmd = "cmd", command = "cmd", meta = "cmd", win = "cmd", fn = "fn",
+}
+
+local function parseCombo(text)
+  local mods, key = {}, nil
+  for part in tostring(text or ""):gmatch("[^+]+") do
+    local p = part:gsub("^%s+", ""):gsub("%s+$", "")
+    local lower = p:lower()
+    if MOD_NAMES[lower] then
+      table.insert(mods, MOD_NAMES[lower])
+    else
+      key = KEY_NAMES[lower] or (lower:match("^f%d+$") and lower) or (#p == 1 and lower) or lower
+    end
+  end
+  return mods, key
+end
+
+local function modsOnly(text)
+  if not text or text == "" then return {} end
+  local mods = {}
+  for part in tostring(text):gmatch("[^+]+") do
+    local m = MOD_NAMES[part:lower():gsub("%s", "")]
+    if m then mods[m] = true end
+  end
+  return mods
+end
+
+-- Claude's key habits come from Linux, where Home/End move the caret. On a
+-- Mac they only scroll, so translate: Home/End -> cmd+Left/Right (line), and
+-- ctrl/cmd+Home/End -> cmd+Up/Down (document). Shift is kept for selecting.
+local function macify(mods, key)
+  if key ~= "home" and key ~= "end" then return mods, key end
+  local doc, out = false, {}
+  for _, m in ipairs(mods) do
+    if m == "ctrl" or m == "cmd" then doc = true else table.insert(out, m) end
+  end
+  table.insert(out, "cmd")
+  if doc then return out, key == "home" and "up" or "down" end
+  return out, key == "home" and "left" or "right"
+end
+
+local function pressKey(text)
+  local mods, key = parseCombo(text)
+  if not key then
+    error("no key in " .. tostring(text))
+  end
+  mods, key = macify(mods, key)
+  if not hs.keycodes.map[key] then error("unknown key: " .. tostring(text)) end
+  hs.eventtap.keyStroke(mods, key, 20000)
+end
+
+local T = hs.eventtap.event.types
+local P = hs.eventtap.event.properties
+
+local function click(pt, button, count, mods)
+  local down, up = T.leftMouseDown, T.leftMouseUp
+  if button == "right" then down, up = T.rightMouseDown, T.rightMouseUp
+  elseif button == "middle" then down, up = T.otherMouseDown, T.otherMouseUp end
+  hs.mouse.absolutePosition(pt)
+  hs.timer.usleep(30000)
+  for i = 1, count do
+    local d = hs.eventtap.event.newMouseEvent(down, pt, mods)
+    d:setProperty(P.mouseEventClickState, i)
+    if button == "middle" then d:setProperty(P.mouseEventButtonNumber, 2) end
+    d:post()
+    hs.timer.usleep(20000)
+    local u = hs.eventtap.event.newMouseEvent(up, pt, mods)
+    u:setProperty(P.mouseEventClickState, i)
+    if button == "middle" then u:setProperty(P.mouseEventButtonNumber, 2) end
+    u:post()
+    if i < count then hs.timer.usleep(40000) end
+  end
+end
+
+local function drag(from, to, mods)
+  hs.mouse.absolutePosition(from)
+  hs.timer.usleep(30000)
+  hs.eventtap.event.newMouseEvent(T.leftMouseDown, from, mods):post()
+  local steps = 12
+  for i = 1, steps do
+    hs.timer.usleep(15000)
+    local p = hs.geometry.point(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps)
+    hs.eventtap.event.newMouseEvent(T.leftMouseDragged, p, mods):post()
+  end
+  hs.timer.usleep(30000)
+  hs.eventtap.event.newMouseEvent(T.leftMouseUp, to, mods):post()
+end
+
+local computer = {}
+
+function computer.screenshot() return screenshot() end
+
+function computer.zoom(input)
+  local r = input.region
+  if type(r) ~= "table" or #r < 4 then error("region must be [x0, y0, x1, y1]") end
+  if not cu.shot then screenshot() end
+  local a, b = toPoint({ r[1], r[2] }), toPoint({ r[3], r[4] })
+  local rect = hs.geometry.rect(math.min(a.x, b.x), math.min(a.y, b.y), math.abs(b.x - a.x), math.abs(b.y - a.y))
+  if rect.w < 4 or rect.h < 4 then error("zoom region is too small") end
+  settle()
+  -- snapshot takes the rect in the screen's own coordinates.
+  local f = cuScreen():fullFrame()
+  local img = cuScreen():snapshot(hs.geometry.rect(rect.x - f.x, rect.y - f.y, rect.w, rect.h))
+  if not img then error("screen capture failed") end
+  -- Fit the region into the usual screenshot size, keeping its aspect ratio.
+  local scale = SHOT_LONG_EDGE / math.max(rect.w, rect.h)
+  return encodeImage(img, math.floor(rect.w * scale), math.floor(rect.h * scale))
+end
+
+local function clickMember(button, count)
+  return function(input)
+    local pt = input.coordinate and toPoint(input.coordinate) or hs.mouse.absolutePosition()
+    click(pt, button, count, modsOnly(input.text))
+    return "OK"
+  end
+end
+computer.left_click = clickMember("left", 1)
+computer.right_click = clickMember("right", 1)
+computer.middle_click = clickMember("middle", 1)
+computer.double_click = clickMember("left", 2)
+computer.triple_click = clickMember("left", 3)
+
+function computer.left_click_drag(input)
+  drag(toPoint(input.start_coordinate), toPoint(input.coordinate), modsOnly(input.text))
+  return "OK"
+end
+
+function computer.mouse_move(input)
+  hs.mouse.absolutePosition(toPoint(input.coordinate))
+  return "OK"
+end
+
+function computer.left_mouse_down()
+  hs.eventtap.event.newMouseEvent(T.leftMouseDown, hs.mouse.absolutePosition()):post()
+  return "OK"
+end
+
+function computer.left_mouse_up()
+  hs.eventtap.event.newMouseEvent(T.leftMouseUp, hs.mouse.absolutePosition()):post()
+  return "OK"
+end
+
+function computer.cursor_position()
+  local p = hs.mouse.absolutePosition()
+  local shot = cu.shot
+  if not shot then return "cursor is not on the current screen" end
+  local f = shot.frame
+  local x = math.floor((p.x - f.x) * shot.w / f.w + 0.5)
+  local y = math.floor((p.y - f.y) * shot.h / f.h + 0.5)
+  return string.format("[%d, %d]", x, y)
+end
+
+function computer.scroll(input)
+  if input.coordinate then hs.mouse.absolutePosition(toPoint(input.coordinate)) end
+  local n = math.max(1, math.min(50, math.floor(tonumber(input.scroll_amount) or 3)))
+  local dir = tostring(input.scroll_direction or "down")
+  local dx, dy = 0, 0
+  if dir == "up" then dy = 1 elseif dir == "down" then dy = -1
+  elseif dir == "left" then dx = 1 elseif dir == "right" then dx = -1
+  else error("scroll_direction must be up, down, left or right") end
+  local mods = {}
+  for m in pairs(modsOnly(input.text)) do table.insert(mods, m) end
+  for _ = 1, n do
+    hs.eventtap.scrollWheel({ dx * 3, dy * 3 }, mods, "line")
+    hs.timer.usleep(10000)
+  end
+  return "OK"
+end
+
+function computer.type(input)
+  local text = tostring(input.text or "")
+  -- keyStrokes types Unicode text as-is; newlines become Return presses.
+  local first = true
+  for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+    if not first then hs.eventtap.keyStroke({}, "return", 20000) end
+    if line ~= "" then hs.eventtap.keyStrokes(line) end
+    first = false
+  end
+  return "OK"
+end
+
+function computer.key(input)
+  local n = math.max(1, math.min(100, math.floor(tonumber(input["repeat"]) or 1)))
+  for _ = 1, n do pressKey(input.text) end
+  return "OK"
+end
+
+function computer.hold_key(input)
+  local mods, key = parseCombo(input.text)
+  local secs = math.max(0, math.min(10, tonumber(input.duration) or 1))
+  local flags = {}
+  for _, m in ipairs(mods) do flags[m] = true end
+  local code = key and hs.keycodes.map[key]
+  if code then hs.eventtap.event.newKeyEvent(flags, code, true):post() end
+  hs.timer.usleep(math.floor(secs * 1e6))
+  if code then hs.eventtap.event.newKeyEvent(flags, code, false):post() end
+  return "OK"
+end
+
+function computer.wait(input)
+  local secs = math.max(0, math.min(3, tonumber(input.duration) or 1))
+  hs.timer.usleep(math.floor(secs * 1e6))
+  return "OK"
+end
+
+-- {action, input, session}: one member call of Claude's computer toolset.
+function actions.computer(args)
+  if args.session ~= cu.session then
+    cu = { session = args.session, screenId = nil, shot = nil, lastInput = 0 }
+  end
+  local fn = computer[args.action]
+  if not fn then error("unsupported computer action: " .. tostring(args.action)) end
+  local input = type(args.input) == "table" and args.input or {}
+  local result = fn(input)
+  if args.action ~= "screenshot" and args.action ~= "zoom" and args.action ~= "cursor_position" then
+    cu.lastInput = hs.timer.secondsSinceEpoch()
+  end
+  return result
+end
+
+-- Point computer use at another display ("the thing on my left monitor").
+function actions.use_screen(args)
+  local s = resolveScreen(args.screen)
+  if not s then error("no such screen: " .. tostring(args.screen)) end
+  if args.session ~= cu.session then cu = { session = args.session, lastInput = 0 } end
+  cu.screenId, cu.shot = s:id(), nil
+  return { screen = screenIndex(s), name = s:name() }
+end
+
+---------------------------------------------------------------------------
 -- HTTP server
 ---------------------------------------------------------------------------
 

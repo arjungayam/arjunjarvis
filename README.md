@@ -29,6 +29,7 @@ flowchart LR
 - **Local speech-to-text.** whisper.cpp runs as a supervised `whisper-server` subprocess, so the model loads once. A typical command transcribes in about 50 ms on Apple Silicon with `base.en`.
 - **"Hey" as the wake word.** No name needed: start a sentence with "hey" ("Hey, mute"). Because "hey" is so common in conversation, it only counts as the first word. Set `JARVIS_WAKE_WORD=jarvis` (or any name) to have a name recognized anywhere in the sentence instead, including the misspellings Whisper produces ("Jervis", "Javis"). Saying just "Hey." plays a chime and opens the follow-up window.
 - **Real split screen.** "Split screen Messages and Terminal on the left monitor" builds a native macOS Split View: both apps full screen in their own Space, not two floating windows. See [Split View](#split-view) for how that's automated.
+- **Sees and uses the screen.** "Text Instinct saying hi", "make the first word bold", "what does the terminal on my left monitor say": Claude takes screenshots and clicks, types, presses keys and scrolls through Claude's computer toolset, routed through Hammerspoon. See [Screen control](#screen-control).
 - **Talk over it.** If you start speaking while it's replying, it stops mid-sentence and listens (echo-aware barge-in, see [Concurrency](#concurrency-design)).
 - **Modern local voice.** Kokoro-82M runs in-process through sherpa-onnx, loaded once at startup. A one-sentence reply synthesizes in about 0.3 s. `make voices` plays the options; `say` is the fallback.
 - **One Claude round trip for most commands.** Claude sends the spoken reply (a `reply` tool call) in the same message as its actions. If they all succeed, that sentence is spoken immediately, skipping the usual second call.
@@ -81,7 +82,8 @@ Values in `.env` take precedence over the environment, so a globally exported `A
 | Variable | Default | |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | (required) | |
-| `JARVIS_MODEL` | `claude-haiku-4-5-20251001` | Any Messages API model. Haiku is fast and cheap enough for always-on use |
+| `JARVIS_MODEL` | `claude-haiku-5-5` | Any Messages API model. Screen control needs a model with the computer toolset (Claude 5 models, Opus 4.8); on others, such as Haiku 4.5, it's left out |
+| `JARVIS_EFFORT` | `low` | `output_config.effort` for Claude 5 models. `low` read screens as accurately as `medium` in testing, and faster |
 | `JARVIS_TTS` | `kokoro` | `kokoro` (neural, local) or `say` (macOS voices) |
 | `JARVIS_VOICE` | `af_heart` | Kokoro: `af_heart`, `af_bella`, `am_michael`, `bf_emma`, `bm_george`, … (a/b = American/British, f/m = female/male). With `say`: any voice from `say -v '?'` |
 | `JARVIS_SPEED` | `1.1` | Kokoro speaking rate |
@@ -188,6 +190,25 @@ macOS has no API for Split View, and `hs.window:setFullScreen` only makes a sing
 
 This is also why plain tiling looked broken with **Stage Manager** on: Stage Manager only shows one "stage" at a time, so the second app was placed correctly but stayed hidden in the side strip. Native Split View bypasses Stage Manager.
 
+## Screen control
+
+On models that support it, every request also carries `{"type": "computer_toolset_20260801"}`, Claude's built-in screen-control toolset. Claude calls its members as ordinary `tool_use` blocks named after the action, tagged `"toolset_name": "computer"`:
+
+```jsonc
+{ "type": "tool_use", "id": "toolu_7", "name": "left_click", "toolset_name": "computer",
+  "input": { "coordinate": [500, 700] } }
+```
+
+The brain forwards each one to the bridge's `computer` action and answers with a `tool_result` that echoes `toolset_name`. For `screenshot` and `zoom` the result content is an image instead of a string. A batch of screen actions stops at the first failure, and the remaining ones are answered with an error rather than run.
+
+- **One display at a time.** The toolset assumes a single screen. The bridge shows Claude the screen with the focused window, and Claude can call `use_screen` ("left", "laptop", 2, ...) to look at another one. A `session` id per command keeps that choice, and the last screenshot's geometry, from leaking into the next command.
+- **Coordinates.** Screenshots are JPEGs scaled to 1456 px on the long edge, so they're small and fast to send. Claude's pixel coordinates are mapped back to global points through the screenshot's screen frame, which also covers Retina scaling and monitors at negative x.
+- **Mac keys.** Claude's key names are xdotool-style (`Return`, `ctrl+s`, `super+l`, `Page_Down`). The bridge maps them to Hammerspoon names, `super` to cmd, and translates Home/End to cmd+arrows, because on a Mac Home and End only scroll.
+- **Settling.** A screenshot taken right after an input waits until 350 ms have passed, so Claude sees the result of its click rather than the frame before it.
+- **Ending the command.** The `reply` fast path (one round trip) is never taken after a screen action, because the result has to be checked first. The prompt also tells Claude that calling `reply` ends the command, so it doesn't announce "typing it now" and stop. Since every step resends the screenshots so far, requests use top-level prompt caching.
+
+Measured on this Mac with Haiku 5.5 at low effort: reading a terminal on the other monitor took 2.4 s (one screenshot). Typing a sentence into TextEdit and bolding a word took about 10 s over several steps.
+
 ## The Claude wire format
 
 `internal/brain/anthropic.go` speaks the Messages API over plain `net/http`, so each step of the loop is visible:
@@ -195,7 +216,7 @@ This is also why plain tiling looked broken with **Stage Manager** on: Stage Man
 ```jsonc
 // 1. We send the command, the tools, and a system prompt with live context.
 POST /v1/messages   (x-api-key, anthropic-version: 2023-06-01)
-{ "model": "claude-haiku-4-5-20251001", "max_tokens": 400,
+{ "model": "claude-haiku-5-5", "max_tokens": 1024,
   "system": "You are Jarvis... Displays (numbered left to right):\n1. DELL U2723QE (external) ...",
   "tools": [{ "name": "open_app", "input_schema": { ... } }, ...],
   "messages": [{ "role": "user", "content": [{ "type": "text", "text": "open chrome on the left monitor" }] }] }
@@ -241,6 +262,8 @@ curl -s localhost:8765 -H "X-Jarvis-Token: $(cat ~/.jarvis_token)" \
 | `focus_app` / `hide_app` / `quit_app` | `name` |
 | `set_volume` | `level` (0–100) or `delta` |
 | `media` | `command`: `playpause` \| `next` \| `previous` \| `mute` |
+| `computer` | `action` (a computer toolset member: `screenshot`, `zoom`, `left_click`, `type`, `key`, `scroll`, ...), `input`, `session` |
+| `use_screen` | `screen`, `session`: which display `computer` sees for the rest of the command |
 
 Positions: `full`, `fullscreen`, `minimize`, `center`, `left`, `right`, `top`, `bottom`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, `left_third`, `center_third`, `right_third`, `left_two_thirds`, `right_two_thirds`.
 

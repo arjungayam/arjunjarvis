@@ -45,7 +45,7 @@ type Config struct {
 
 // Defaults.
 const (
-	DefaultModel       = "claude-haiku-4-5-20251001"
+	DefaultModel       = "claude-haiku-5-5"
 	DefaultKokoroVoice = "af_heart"
 	DefaultSayVoice    = "Daniel" // en_GB
 	DefaultAPIBase     = "https://api.anthropic.com"

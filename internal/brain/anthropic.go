@@ -32,18 +32,41 @@ const APIVersion = "2023-06-01"
 
 // Request is the body of POST /v1/messages.
 type Request struct {
-	Model     string    `json:"model"`
-	MaxTokens int       `json:"max_tokens"`
-	System    string    `json:"system,omitempty"`
-	Tools     []Tool    `json:"tools,omitempty"`
-	Messages  []Message `json:"messages"`
+	Model        string        `json:"model"`
+	MaxTokens    int           `json:"max_tokens"`
+	System       string        `json:"system,omitempty"`
+	Tools        []Tool        `json:"tools,omitempty"`
+	Messages     []Message     `json:"messages"`
+	Thinking     *Thinking     `json:"thinking,omitempty"`
+	OutputConfig *OutputConfig `json:"output_config,omitempty"`
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
 }
 
-// Tool describes one callable function with a JSON Schema for its input.
+// Thinking is {"type": "disabled"} or {"type": "adaptive"}.
+type Thinking struct {
+	Type string `json:"type"`
+}
+
+// OutputConfig carries effort: low, medium, high (Claude 4.6+ / 5.x models).
+type OutputConfig struct {
+	Effort string `json:"effort,omitempty"`
+}
+
+// CacheControl at the top level caches the longest reusable prefix, which
+// matters in multi-step screen tasks where every request resends the
+// screenshots so far.
+type CacheControl struct {
+	Type string `json:"type"`
+}
+
+// Tool is either a function we define (Name, Description, InputSchema) or an
+// Anthropic-defined toolset identified only by Type, such as
+// {"type": "computer_toolset_20260801"}.
 type Tool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Type        string          `json:"type,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
 // Message is one conversation turn.
@@ -55,17 +78,91 @@ type Message struct {
 // Block is a content block. Which fields are set depends on Type:
 //
 //	text:        Text
-//	tool_use:    ID, Name, Input           (from Claude)
-//	tool_result: ToolUseID, Content, IsError (from us)
+//	tool_use:    ID, Name, Input, ToolsetName           (from Claude)
+//	tool_result: ToolUseID, Content or Images, IsError (from us)
+//
+// Computer toolset calls are tool_use blocks whose Name is the action
+// (screenshot, left_click, ...) and whose ToolsetName is "computer"; their
+// results must echo ToolsetName.
 type Block struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   string          `json:"content,omitempty"`
-	IsError   bool            `json:"is_error,omitempty"`
+	Type        string          `json:"type"`
+	Text        string          `json:"text,omitempty"`
+	ID          string          `json:"id,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Input       json.RawMessage `json:"input,omitempty"`
+	ToolsetName string          `json:"toolset_name,omitempty"`
+	ToolUseID   string          `json:"tool_use_id,omitempty"`
+	Content     string          `json:"content,omitempty"`
+	IsError     bool            `json:"is_error,omitempty"`
+
+	// Images, if set, make a tool_result's content an array of images
+	// (screenshots) instead of the Content string.
+	Images []Image `json:"-"`
+
+	// raw is the block exactly as the API sent it. Assistant turns are echoed
+	// back verbatim, including fields this struct doesn't model.
+	raw json.RawMessage
+}
+
+// Image is a base64-encoded picture for a tool_result.
+type Image struct {
+	MediaType string // image/jpeg or image/png
+	Data      string // base64
+}
+
+type plainBlock Block
+
+// UnmarshalJSON keeps the original bytes so the block round-trips unchanged.
+func (b *Block) UnmarshalJSON(data []byte) error {
+	// content is a string in our tool results but may be an array of
+	// blocks (image results, server tool results); only the string form is
+	// kept in Content, and raw preserves the rest.
+	var p struct {
+		plainBlock
+		Content json.RawMessage `json:"content,omitempty"`
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*b = Block(p.plainBlock)
+	_ = json.Unmarshal(p.Content, &b.Content)
+	b.raw = append(json.RawMessage(nil), data...)
+	return nil
+}
+
+// MarshalJSON echoes received blocks verbatim and renders image results as
+// {"content": [{"type": "image", "source": {...}}, ...]}.
+func (b Block) MarshalJSON() ([]byte, error) {
+	if b.raw != nil {
+		return b.raw, nil
+	}
+	if len(b.Images) == 0 {
+		return json.Marshal(plainBlock(b))
+	}
+	type source struct {
+		Type      string `json:"type"`
+		MediaType string `json:"media_type"`
+		Data      string `json:"data"`
+	}
+	type part struct {
+		Type   string  `json:"type"`
+		Text   string  `json:"text,omitempty"`
+		Source *source `json:"source,omitempty"`
+	}
+	var parts []part
+	for _, img := range b.Images {
+		parts = append(parts, part{Type: "image", Source: &source{Type: "base64", MediaType: img.MediaType, Data: img.Data}})
+	}
+	if b.Content != "" {
+		parts = append(parts, part{Type: "text", Text: b.Content})
+	}
+	return json.Marshal(struct {
+		Type        string `json:"type"`
+		ToolUseID   string `json:"tool_use_id"`
+		ToolsetName string `json:"toolset_name,omitempty"`
+		Content     []part `json:"content"`
+		IsError     bool   `json:"is_error,omitempty"`
+	}{b.Type, b.ToolUseID, b.ToolsetName, parts, b.IsError})
 }
 
 // Response is the body of a successful /v1/messages call.

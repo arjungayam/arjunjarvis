@@ -54,6 +54,21 @@ func (f *fakeHammerspoon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// the previous placement.
 		io.WriteString(w, `{"ok":true,"result":{"moved":{"app":"Terminal","title":"`+strings.Repeat("x", 250)+
 			`","screen":2,"frame":{"x":864,"y":33,"w":864,"h":1039}},"previous":{"screen":1,"frame":{"x":-1920,"y":67,"w":863,"h":1030}}}}`)
+	case "computer":
+		var args struct {
+			Action string `json:"action"`
+		}
+		json.Unmarshal(req.Args, &args)
+		switch args.Action {
+		case "screenshot":
+			io.WriteString(w, `{"ok":true,"result":{"image":"/9j/AAAA","media_type":"image/jpeg","width":1456,"height":819}}`)
+		case "left_click", "type", "key":
+			io.WriteString(w, `{"ok":true,"result":"OK"}`)
+		default:
+			io.WriteString(w, `{"ok":false,"error":"unsupported computer action: `+args.Action+`"}`)
+		}
+	case "use_screen":
+		io.WriteString(w, `{"ok":true,"result":{"screen":1,"name":"DELL U2723QE"}}`)
 	case "quit_app":
 		io.WriteString(w, `{"ok":false,"error":"app is not running: Spotfy"}`)
 	default:
@@ -73,6 +88,7 @@ type fakeClaude struct {
 	mu        sync.Mutex
 	responses []string
 	requests  []brain.Request
+	bodies    []string // raw request bodies, for checking the wire format
 }
 
 func (f *fakeClaude) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -80,13 +96,15 @@ func (f *fakeClaude) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Get("anthropic-version") != brain.APIVersion {
 		f.t.Errorf("bad request: %s %v", r.URL.Path, r.Header)
 	}
+	body, _ := io.ReadAll(r.Body)
 	var req brain.Request
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		f.t.Fatalf("decode: %v", err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
+	f.bodies = append(f.bodies, string(body))
 	if len(f.responses) == 0 {
 		f.t.Fatal("unexpected extra Claude call")
 	}
@@ -241,7 +259,7 @@ func TestStepLimit(t *testing.T) {
 	b, _, _ := setup(t, loop, loop, loop)
 	b.MaxSteps = 3
 	reply, err := b.Handle(context.Background(), "loop forever")
-	if err != nil || !strings.Contains(reply, "too many steps") {
+	if err != nil || !strings.Contains(reply, "couldn't finish") {
 		t.Fatalf("reply=%q err=%v", reply, err)
 	}
 }
@@ -262,7 +280,10 @@ func TestHistoryKeepsPreviousFrameForPutItBack(t *testing.T) {
 // A malformed schema would make every API request fail with a 400.
 func TestToolSchemasAreValidJSON(t *testing.T) {
 	seen := map[string]bool{}
-	for _, tool := range brain.Tools {
+	for _, tool := range append(append([]brain.Tool{}, brain.Tools...), brain.ScreenTools...) {
+		if tool.Type != "" {
+			continue // Anthropic-defined toolset: no schema of ours
+		}
 		var s struct {
 			Type string `json:"type"`
 		}
@@ -307,5 +328,122 @@ func TestFastPathNotTakenForLookups(t *testing.T) {
 	reply, _ := b.Handle(context.Background(), "where is slack")
 	if len(fc.requests) != 2 || reply != "Slack is on your laptop." {
 		t.Errorf("lookup results must go back to Claude: calls=%d reply=%q", len(fc.requests), reply)
+	}
+}
+
+func setupModel(t *testing.T, model string, responses ...string) (*brain.Brain, *fakeClaude, *fakeHammerspoon) {
+	t.Helper()
+	b, fc, hs := setup(t, responses...)
+	nb := brain.New(b.LLM, b.Exec, model)
+	nb.Log, nb.Now = b.Log, b.Now
+	return nb, fc, hs
+}
+
+func TestScreenToolsOnlyForSupportingModels(t *testing.T) {
+	b, fc, _ := setupModel(t, "claude-haiku-5-5", doneText)
+	b.Handle(context.Background(), "hello")
+	body := fc.bodies[0]
+	for _, want := range []string{`{"type":"computer_toolset_20260801"}`, `"name":"use_screen"`,
+		`"thinking":{"type":"disabled"}`, `"output_config":{"effort":"low"}`, `"cache_control":{"type":"ephemeral"}`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("haiku 5.5 request is missing %s", want)
+		}
+	}
+
+	old, fc2, _ := setupModel(t, "claude-haiku-4-5-20251001", doneText)
+	old.Handle(context.Background(), "hello")
+	for _, bad := range []string{"computer_toolset", "output_config", "thinking"} {
+		if strings.Contains(fc2.bodies[0], bad) {
+			t.Errorf("haiku 4.5 request must not contain %s (it 400s)", bad)
+		}
+	}
+}
+
+// A screen task: screenshot, then a batch of click + type + key, then reply.
+// Checks the wire format the computer toolset requires: tool_use blocks
+// echoed verbatim (toolset_name, caller), image results, toolset_name on
+// every result.
+func TestComputerToolsetLoop(t *testing.T) {
+	b, fc, hs := setupModel(t, "claude-haiku-5-5",
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"s1","name":"screenshot","input":{},"toolset_name":"computer","caller":{"type":"direct"}}]}`,
+		`{"stop_reason":"tool_use","content":[
+			{"type":"tool_use","id":"c1","name":"left_click","input":{"coordinate":[500,700]},"toolset_name":"computer","caller":{"type":"direct"}},
+			{"type":"tool_use","id":"c2","name":"type","input":{"text":"hi"},"toolset_name":"computer","caller":{"type":"direct"}},
+			{"type":"tool_use","id":"c3","name":"key","input":{"text":"Return"},"toolset_name":"computer","caller":{"type":"direct"}}]}`,
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"s2","name":"screenshot","input":{},"toolset_name":"computer","caller":{"type":"direct"}}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Sent hi to Instinct."}]}`)
+	reply, err := b.Handle(context.Background(), "text instinct saying hi")
+	if err != nil || reply != "Sent hi to Instinct." {
+		t.Fatalf("reply=%q err=%v", reply, err)
+	}
+	if len(fc.requests) != 4 {
+		t.Fatalf("claude calls = %d, want 4", len(fc.requests))
+	}
+	second := fc.bodies[1]
+	for _, want := range []string{
+		`"caller":{"type":"direct"}`, // assistant turn echoed verbatim
+		`{"type":"tool_result","tool_use_id":"s1","toolset_name":"computer","content":[{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/AAAA"}}]}`,
+	} {
+		if !strings.Contains(second, want) {
+			t.Errorf("second request missing %s\n%s", want, second)
+		}
+	}
+	if third := fc.bodies[2]; strings.Count(third, `{"type":"tool_result","toolset_name":"computer","tool_use_id":"c`) != 3 || strings.Count(third, `"content":"OK"`) != 3 {
+		t.Errorf("want three OK results with toolset_name:\n%s", third)
+	}
+	var clicks int
+	for _, a := range hs.actions() {
+		if strings.HasPrefix(a, "computer ") {
+			clicks++
+			if !strings.Contains(a, `"session":"`) {
+				t.Errorf("computer call without session: %s", a)
+			}
+		}
+	}
+	if clicks != 5 {
+		t.Errorf("computer calls = %d, want 5", clicks)
+	}
+}
+
+func TestComputerBatchStopsAtFirstFailure(t *testing.T) {
+	b, fc, hs := setupModel(t, "claude-haiku-5-5",
+		`{"stop_reason":"tool_use","content":[
+			{"type":"tool_use","id":"c1","name":"hold_mouse","input":{},"toolset_name":"computer"},
+			{"type":"tool_use","id":"c2","name":"left_click","input":{"coordinate":[1,1]},"toolset_name":"computer"}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"That didn't work."}]}`)
+	b.Handle(context.Background(), "do something")
+	if n := strings.Count(strings.Join(hs.actions(), "\n"), "left_click"); n != 0 {
+		t.Errorf("the click after a failed action ran")
+	}
+	if !strings.Contains(fc.bodies[1], "Not executed: an earlier computer action in this turn failed.") {
+		t.Errorf("skipped action needs an error result:\n%s", fc.bodies[1])
+	}
+}
+
+func TestReplyToolThenEndTurnKeepsSentence(t *testing.T) {
+	b, _, _ := setupModel(t, "claude-haiku-5-5",
+		`{"stop_reason":"tool_use","content":[
+			{"type":"tool_use","id":"c1","name":"left_click","input":{"coordinate":[1,1]},"toolset_name":"computer"},
+			{"type":"tool_use","id":"r","name":"reply","input":{"text":"Clicked it."}}]}`,
+		`{"stop_reason":"end_turn","content":[]}`)
+	reply, _ := b.Handle(context.Background(), "click it")
+	if reply != "Clicked it." {
+		t.Errorf("reply = %q", reply)
+	}
+}
+
+func TestUseScreenGetsSession(t *testing.T) {
+	b, _, hs := setupModel(t, "claude-haiku-5-5",
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"u","name":"use_screen","input":{"screen":"left"}}]}`,
+		doneText)
+	b.Handle(context.Background(), "click the thing on my left monitor")
+	found := false
+	for _, a := range hs.actions() {
+		if strings.HasPrefix(a, "use_screen ") && strings.Contains(a, `"session":"`) && strings.Contains(a, `"screen":"left"`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("use_screen not forwarded with a session: %v", hs.actions())
 	}
 }

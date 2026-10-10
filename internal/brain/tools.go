@@ -16,6 +16,26 @@ func schema(s string) json.RawMessage { return json.RawMessage(s) }
 // its actions (see the fast path in Brain.Handle).
 const ReplyTool = "reply"
 
+// ComputerToolset is Claude's built-in screen control: screenshot, zoom,
+// clicks, drags, typing, keys and scrolling. Claude calls its members as
+// tool_use blocks named after the action with toolset_name "computer"; the
+// brain forwards them to the bridge's "computer" action.
+var ComputerToolset = Tool{Type: "computer_toolset_20260801"}
+
+// UseScreenTool picks which display the computer toolset sees.
+const UseScreenTool = "use_screen"
+
+// ScreenTools go with ComputerToolset on models that support it.
+var ScreenTools = []Tool{
+	ComputerToolset,
+	{
+		Name: UseScreenTool,
+		Description: "Choose which display the screenshot and click tools act on. By default they use the screen with the focused window. " +
+			"Call this first when what the user means is on another monitor.",
+		InputSchema: schema(`{"type":"object","properties":{"screen":{"type":"string","description":` + quote(screenDesc) + `}},"required":["screen"]}`),
+	},
+}
+
 // Tools is the tool list sent with every request.
 var Tools = []Tool{
 	{

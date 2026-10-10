@@ -23,14 +23,29 @@ Rules:
 - Chrome may have a "Who's using Chrome?" profile picker window; never move or place that window.
 - If a tool fails, try a sensible fix once (another app name, list_windows to find the window) before giving up.
 - Your reply is spoken aloud: ONE short sentence, plain words, no markdown, no lists, no emoji. Example: "Chrome is on the left monitor."
-- Speed matters. Whenever you call action tools, call the reply tool in the SAME message, phrased as already done ("Chrome is on the left monitor."). Never send actions without reply. Only when you first need information from a list_ tool, look it up first and reply afterwards.
+- Speed matters. Whenever you call action tools, call the reply tool in the SAME message, phrased as already done ("Chrome is on the left monitor."). Never send actions without reply (screen tasks with the computer tools are the exception, see below). Only when you first need information from a list_ tool, look it up first and reply afterwards.
 - If the request isn't something to do on the Mac (small talk, a question), just answer in one short sentence without tools.`
+
+const screenPrompt = `
+
+You can also see and use the screen like a person: screenshot, zoom, left_click, double_click, type, key, scroll, left_click_drag and the rest of the computer tools. Use them for anything INSIDE an app or web page: clicking buttons, links and tabs, filling in fields, writing and sending a message, choosing menu items, scrolling, and reading what's on screen ("what does this say", "summarize this page").
+- Opening apps, websites, tabs and arranging windows still go through the dedicated tools above; they're faster and exact. Combine them: focus_app or switch_tab first, then work inside it with the screen.
+- Start with a screenshot. It shows the display with the focused window; if what the user means is on another monitor, call use_screen first. Coordinates are pixels in the latest screenshot.
+- This is a Mac: shortcuts use cmd ("cmd+l" focuses the address bar, "cmd+a" selects all, "cmd+f" finds, "cmd+w" closes a tab). Click a text field before typing into it. Mac text editing: cmd+Left/cmd+Right go to the start/end of a line (Home and End only scroll), alt+Left/alt+Right move by word, add shift to select (alt+shift+Right selects a word). Double-click selects a word.
+- Screenshots already wait for the screen to settle after your last action; use wait only for something slow like a page loading.
+- Several actions may go in one message when you're sure of the layout (click a field, type, press Return). Then take a screenshot to check it worked before you reply.
+- Calling reply ENDS the command: nothing after it runs. So when a task needs the screen (typing, clicking, sending, reading), do NOT call reply alongside open_app/focus_app/open_url; open the app, take a screenshot, do the work, check it, and only then reply once with what you did ("Sent hi to Instinct."). Don't narrate the steps.
+- Sending a message or email the user dictated, posting what they asked for, and filling forms are fine. Never buy or pay for anything, delete things, or change account or security settings unless the user explicitly asked for exactly that. If you hit a login, password or verification code, stop and tell the user.
+- If something on screen is ambiguous (two people with the same name), pick the obvious one; ask only if it truly matters.`
 
 // buildSystemPrompt combines the static instructions with live context:
 // the current display layout, the front windows, and recent commands.
-func buildSystemPrompt(now time.Time, live liveContext, history []Turn) string {
+func buildSystemPrompt(now time.Time, live liveContext, history []Turn, screen bool) string {
 	var b strings.Builder
 	b.WriteString(basePrompt)
+	if screen {
+		b.WriteString(screenPrompt)
+	}
 	fmt.Fprintf(&b, "\n\nCurrent time: %s", now.Format("Mon Jan 2 15:04"))
 
 	var sys struct {
@@ -55,7 +70,11 @@ func buildSystemPrompt(now time.Time, live liveContext, history []Turn) string {
 		b.WriteString("\nRecent commands, oldest first:\n")
 		for _, t := range history {
 			fmt.Fprintf(&b, "- [%s] %q\n", t.At.Format("15:04:05"), t.Command)
-			for _, a := range t.Actions {
+			for i, a := range t.Actions {
+				if i == maxHistoryActions {
+					fmt.Fprintf(&b, "    ... and %d more actions\n", len(t.Actions)-i)
+					break
+				}
 				status := "ok"
 				if a.Failed {
 					status = "error"
@@ -69,6 +88,10 @@ func buildSystemPrompt(now time.Time, live liveContext, history []Turn) string {
 	}
 	return b.String()
 }
+
+// maxHistoryActions bounds how many actions per past command go into the
+// prompt; a screen task can take dozens of clicks.
+const maxHistoryActions = 8
 
 type screenInfo struct {
 	Index   int    `json:"index"`

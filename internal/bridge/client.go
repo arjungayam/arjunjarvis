@@ -23,7 +23,7 @@ type Client struct {
 // New returns a client with a short timeout: every bridge action is local
 // and fast, and open_app replies before its window is placed.
 func New(baseURL, token string) *Client {
-	return &Client{BaseURL: baseURL, Token: token, HTTP: &http.Client{Timeout: 10 * time.Second}}
+	return &Client{BaseURL: baseURL, Token: token, HTTP: &http.Client{Timeout: 20 * time.Second}}
 }
 
 type request struct {
@@ -66,7 +66,7 @@ func (c *Client) Call(ctx context.Context, action string, args json.RawMessage) 
 		return nil, fmt.Errorf("hammerspoon bridge unreachable (is Hammerspoon running?): %w", err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20)) // screenshots are ~0.5 MB
 	if err != nil {
 		return nil, err
 	}
