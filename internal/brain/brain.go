@@ -98,17 +98,25 @@ func (b *Brain) tools() []Tool {
 func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	turn := Turn{At: b.Now(), Command: command}
 
-	live := b.liveContext(ctx)
+	// session ties this command's screen actions together in the bridge
+	// (which display is being looked at, the last screenshot's geometry).
+	session := fmt.Sprintf("%d", turn.At.UnixNano())
+	live := b.liveContext(ctx, session)
+
+	// The context and (on screen-capable models) a screenshot ride along with
+	// the command, which saves screen tasks a round trip just to look.
+	content := []Block{{Type: "text", Text: "<context>\n" + buildContext(turn.At, live, b.History.Recent()) + "</context>"}}
+	if live.Shot != nil {
+		content = append(content, Block{Type: "text", Text: "Screenshot of the display with the focused window:"}, *live.Shot)
+	}
+	content = append(content, Block{Type: "text", Text: command})
 
 	req := &Request{
 		Model:     b.Model,
 		MaxTokens: b.MaxTokens,
-		System:    buildSystemPrompt(turn.At, live, b.History.Recent(), b.Screen),
+		System:    SystemPrompt(buildSystemPrompt(b.Screen)),
 		Tools:     b.tools(),
-		Messages: []Message{{
-			Role:    "user",
-			Content: []Block{{Type: "text", Text: command}},
-		}},
+		Messages:  []Message{{Role: "user", Content: content}},
 	}
 	if b.Effort != "" {
 		req.OutputConfig = &OutputConfig{Effort: b.Effort}
@@ -119,9 +127,6 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	if b.Screen {
 		req.CacheControl = &CacheControl{Type: "ephemeral"}
 	}
-	// session ties this command's screen actions together in the bridge
-	// (which display is being looked at, the last screenshot's geometry).
-	session := fmt.Sprintf("%d", turn.At.UnixNano())
 	var lastReply string
 	// acted: something on the Mac changed. failed: some action errored.
 	// Successful actions are not announced (the user can see them); only
@@ -166,13 +171,16 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 		// parallelism here would be a bug, not a speedup.
 		var results []Block
 		var replied string
+		sentReply := false // replied may be "": nothing to say
 		allOK, onlyActions := true, true
 		screenFailed := false
+		changedBy := "" // last non-screen action in this message, until a screenshot
 		for _, blk := range resp.Content {
 			if blk.Type != "tool_use" {
 				continue
 			}
 			if blk.Name == ReplyTool {
+				sentReply = true
 				replied = replyText(blk.Input)
 				lastReply = replied
 				results = append(results, Block{Type: "tool_result", ToolUseID: blk.ID, Content: "spoken"})
@@ -182,25 +190,36 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 				// A batch of screen actions stops at the first failure:
 				// clicking on after a miss would act on the wrong thing.
 				var res Block
-				if screenFailed {
+				if changedBy != "" && screenInputActions[blk.Name] {
+					// Clicking or typing into a screen Claude hasn't seen since
+					// an app or tab changed lands in the wrong place.
+					res = Block{Type: "tool_result", ToolUseID: blk.ID, ToolsetName: "computer", IsError: true,
+						Content: "Not executed: " + changedBy + " changed the screen. Take a screenshot first, then act on what you see."}
+				} else if screenFailed {
 					res = Block{Type: "tool_result", ToolUseID: blk.ID, ToolsetName: "computer", IsError: true,
 						Content: "Not executed: an earlier computer action in this turn failed."}
 				} else {
 					res = b.runComputer(ctx, blk, session, &turn)
 				}
-				screenFailed = screenFailed || res.IsError
+				screenFailed = screenFailed || res.IsError && !strings.HasPrefix(res.Content, "Not executed: "+changedBy)
+				if blk.Name == "screenshot" && !res.IsError {
+					changedBy = ""
+				}
 				acted = acted || !screenImageActions[blk.Name] && blk.Name != "cursor_position"
 				results = append(results, res)
 				allOK = allOK && !res.IsError
-				// Screen actions need a look afterwards to confirm they
-				// worked, so they never take the fast path.
-				onlyActions = false
+				// A screenshot must go back to Claude; a click or key sent
+				// with reply means Claude is sure of the outcome.
+				onlyActions = onlyActions && !screenImageActions[blk.Name] && blk.Name != "cursor_position"
 				continue
 			}
 			if blk.Name == UseScreenTool {
 				blk.Input = withSession(blk.Input, session)
 			}
 			res := b.runTool(ctx, blk, &turn)
+			if !res.IsError && !readOnlyTools[blk.Name] && blk.Name != UseScreenTool {
+				changedBy = blk.Name
+			}
 			results = append(results, res)
 			allOK = allOK && !res.IsError
 			onlyActions = onlyActions && !readOnlyTools[blk.Name]
@@ -212,7 +231,11 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 		// already correct and the second round trip (~0.5-1s) can be skipped.
 		// Failures, and lookups whose results Claude still has to read, fall
 		// through to the normal loop.
-		if replied != "" && allOK && onlyActions {
+		// Fast path: a message of actions that all worked ends the command,
+		// with or without a reply call. Claude keeps a task going by asking
+		// for something it must read (a screenshot, a list_ tool) in the
+		// same message. Failures go back to Claude to recover.
+		if allOK && onlyActions && (sentReply || len(results) > 0) {
 			b.Log.Debug("fast path: reply sent alongside the actions")
 			turn.Reply = replied
 			return done()
@@ -243,6 +266,7 @@ var readOnlyTools = map[string]bool{"list_screens": true, "list_windows": true, 
 // system prompt.
 type liveContext struct {
 	Screens, Windows, System json.RawMessage
+	Shot                     *Block // image block of the focused display, if Screen
 }
 
 // liveContext fetches the display layout, window list and system facts
@@ -250,7 +274,7 @@ type liveContext struct {
 // trip instead of three. Each goroutine writes only its own field, and
 // wg.Wait makes those writes visible to the caller. Failures are not fatal:
 // Claude can still answer, and will see the bridge error if it tries a tool.
-func (b *Brain) liveContext(ctx context.Context) liveContext {
+func (b *Brain) liveContext(ctx context.Context, session string) liveContext {
 	var (
 		lc liveContext
 		wg sync.WaitGroup
@@ -268,6 +292,23 @@ func (b *Brain) liveContext(ctx context.Context) liveContext {
 	go fetch("list_screens", &lc.Screens)
 	go fetch("list_windows", &lc.Windows)
 	go fetch("system_info", &lc.System)
+	if b.Screen {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			args, _ := json.Marshal(map[string]string{"action": "screenshot", "session": session})
+			out, err := b.Exec.Call(ctx, "computer", args)
+			var img struct {
+				Image     string `json:"image"`
+				MediaType string `json:"media_type"`
+			}
+			if err != nil || json.Unmarshal(out, &img) != nil || img.Image == "" {
+				b.Log.Warn("screenshot for context failed", "err", err)
+				return
+			}
+			lc.Shot = &Block{Type: "image", Images: []Image{{MediaType: img.MediaType, Data: img.Image}}}
+		}()
+	}
 	wg.Wait()
 	return lc
 }
@@ -294,6 +335,13 @@ func (b *Brain) runTool(ctx context.Context, blk Block, turn *Turn) Block {
 		Tool: blk.Name, Input: compact(input), Result: truncate(res.Content, maxHistoryResult), Failed: res.IsError,
 	})
 	return res
+}
+
+// screenInputActions act on whatever is under the cursor or has focus.
+var screenInputActions = map[string]bool{
+	"left_click": true, "right_click": true, "middle_click": true, "double_click": true, "triple_click": true,
+	"left_click_drag": true, "left_mouse_down": true, "left_mouse_up": true, "type": true, "key": true,
+	"hold_key": true, "scroll": true,
 }
 
 // screenImageActions return a picture rather than "OK".

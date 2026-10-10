@@ -34,12 +34,45 @@ const APIVersion = "2023-06-01"
 type Request struct {
 	Model        string        `json:"model"`
 	MaxTokens    int           `json:"max_tokens"`
-	System       string        `json:"system,omitempty"`
+	System       SystemPrompt  `json:"system,omitempty"`
 	Tools        []Tool        `json:"tools,omitempty"`
 	Messages     []Message     `json:"messages"`
 	Thinking     *Thinking     `json:"thinking,omitempty"`
 	OutputConfig *OutputConfig `json:"output_config,omitempty"`
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
+}
+
+// SystemPrompt is sent as one text block with a cache breakpoint, so the
+// tools and instructions (~10k tokens) are read from the prompt cache on
+// every command instead of being processed again.
+type SystemPrompt string
+
+func (p SystemPrompt) MarshalJSON() ([]byte, error) {
+	return json.Marshal([]struct {
+		Type         string        `json:"type"`
+		Text         string        `json:"text"`
+		CacheControl *CacheControl `json:"cache_control"`
+	}{{"text", string(p), &CacheControl{Type: "ephemeral"}}})
+}
+
+func (p *SystemPrompt) UnmarshalJSON(data []byte) error {
+	var str string
+	if json.Unmarshal(data, &str) == nil {
+		*p = SystemPrompt(str)
+		return nil
+	}
+	var blocks []struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(data, &blocks); err != nil {
+		return err
+	}
+	var all string
+	for _, b := range blocks {
+		all += b.Text
+	}
+	*p = SystemPrompt(all)
+	return nil
 }
 
 // Thinking is {"type": "disabled"} or {"type": "adaptive"}.
@@ -143,6 +176,13 @@ func (b Block) MarshalJSON() ([]byte, error) {
 		Type      string `json:"type"`
 		MediaType string `json:"media_type"`
 		Data      string `json:"data"`
+	}
+	if b.Type == "image" { // a bare image block in a user message
+		img := b.Images[0]
+		return json.Marshal(struct {
+			Type   string `json:"type"`
+			Source source `json:"source"`
+		}{"image", source{"base64", img.MediaType, img.Data}})
 	}
 	type part struct {
 		Type   string  `json:"type"`

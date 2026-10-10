@@ -210,6 +210,9 @@ The brain forwards each one to the bridge's `computer` action and answers with a
 - **Settling.** A screenshot taken right after an input waits until 350 ms have passed, so Claude sees the result of its click rather than the frame before it.
 - **Ending the command.** The `reply` fast path (one round trip) is never taken after a screen action, because the result has to be checked first. The prompt also tells Claude that calling `reply` ends the command, so it doesn't announce "typing it now" and stop. Since every step resends the screenshots so far, requests use top-level prompt caching.
 
+- **No blind input.** After anything that changes the screen (opening or focusing an app, a tab, a window move), clicks and typing in the same message are refused with an error until Claude takes a screenshot. Otherwise "open TextEdit, cmd+n, type" types into whatever was in front before.
+- **Speed.** The command arrives with a screenshot of the focused display, taken while the other context is fetched, so screen tasks don't spend a round trip just looking. The system prompt and tools are static and carry a cache breakpoint; the time, windows and history go in the user message. A message of actions that all worked ends the command, with no second call; Claude keeps a task going by asking for a screenshot in the same message.
+
 Measured on this Mac with Haiku 5.5 at low effort: reading a terminal on the other monitor took 2.4 s (one screenshot). Typing a sentence into TextEdit and bolding a word took about 10 s over several steps.
 
 ## The Claude wire format

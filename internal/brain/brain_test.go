@@ -138,9 +138,10 @@ func setup(t *testing.T, responses ...string) (*brain.Brain, *fakeClaude, *fakeH
 	return b, fc, hs
 }
 
-// A tool call with no spoken sentence: forces the full two-call loop.
+// An action plus a lookup Claude must read: forces the full two-call loop.
 const openChromeToolUse = `{"id":"msg_1","model":"test-model","stop_reason":"tool_use","content":[
-	{"type":"tool_use","id":"toolu_1","name":"open_app","input":{"name":"Google Chrome","screen":"left"}}]}`
+	{"type":"tool_use","id":"toolu_1","name":"open_app","input":{"name":"Google Chrome","screen":"left"}},
+	{"type":"tool_use","id":"toolu_9","name":"list_windows","input":{}}]}`
 
 // The same call with the reply written alongside it: eligible for the fast path.
 const openChromeWithReply = `{"id":"msg_1","model":"test-model","stop_reason":"tool_use","content":[
@@ -164,7 +165,10 @@ func TestToolLoop(t *testing.T) {
 	// The bridge saw the three context lookups (run concurrently, so in any
 	// order), then exactly the tool Claude chose.
 	got := hs.actions()
-	if len(got) != 4 {
+	if len(got) != 5 { // 3 lookups + open_app + list_windows
+		t.Fatalf("bridge calls = %q", got)
+	}
+	if len(got) < 4 {
 		t.Fatalf("bridge calls = %q", got)
 	}
 	lookups := []string{got[0], got[1], got[2]}
@@ -181,15 +185,15 @@ func TestToolLoop(t *testing.T) {
 	if first.Model != "test-model" || len(first.Tools) != len(brain.Tools) {
 		t.Errorf("first request model=%q tools=%d", first.Model, len(first.Tools))
 	}
-	if !strings.Contains(first.System, "1. DELL U2723QE (external)") ||
-		!strings.Contains(first.System, "2. Built-in Retina Display (laptop, primary, has focus)") {
-		t.Errorf("system prompt lacks live screen layout:\n%s", first.System)
+	if !strings.Contains(promptOf(first), "1. DELL U2723QE (external)") ||
+		!strings.Contains(promptOf(first), "2. Built-in Retina Display (laptop, primary, has focus)") {
+		t.Errorf("system prompt lacks live screen layout:\n%s", promptOf(first))
 	}
-	if !strings.Contains(first.System, "The user's browser is Comet.") {
-		t.Errorf("system prompt lacks the default browser:\n%s", first.System)
+	if !strings.Contains(promptOf(first), "The user's browser is Comet.") {
+		t.Errorf("system prompt lacks the default browser:\n%s", promptOf(first))
 	}
-	if !strings.Contains(first.System, `Slack: "general" on screen 2`) {
-		t.Errorf("system prompt lacks windows:\n%s", first.System)
+	if !strings.Contains(promptOf(first), `Slack: "general" on screen 2`) {
+		t.Errorf("system prompt lacks windows:\n%s", promptOf(first))
 	}
 
 	// Second request: user, assistant(tool_use echoed), user(tool_result).
@@ -232,7 +236,7 @@ func TestHistoryFeedsNextPrompt(t *testing.T) {
 	if _, err := b.Handle(ctx, "put it back"); err != nil {
 		t.Fatal(err)
 	}
-	sys := fc.requests[2].System
+	sys := promptOf(fc.requests[2])
 	for _, want := range []string{
 		`"open chrome on the left monitor"`,
 		`open_app {"name":"Google Chrome","screen":"left"} -> ok`,
@@ -268,12 +272,11 @@ func TestStepLimit(t *testing.T) {
 func TestHistoryKeepsPreviousFrameForPutItBack(t *testing.T) {
 	b, fc, _ := setup(t,
 		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"move_window","input":{"app":"Terminal","screen":"laptop","position":"right"}}]}`,
-		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}`,
 		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Okay."}]}`)
 	ctx := context.Background()
-	b.Handle(ctx, "put terminal on the right half of my laptop")
+	b.Handle(ctx, "put terminal on the right half of my laptop") // one call: actions-only message
 	b.Handle(ctx, "put it back")
-	if sys := fc.requests[2].System; !strings.Contains(sys, `"previous":{"screen":1,"frame":{"x":-1920,"y":67,"w":863,"h":1030}}`) {
+	if sys := promptOf(fc.requests[1]); !strings.Contains(sys, `"previous":{"screen":1,"frame":{"x":-1920,"y":67,"w":863,"h":1030}}`) {
 		t.Errorf("previous frame missing from history:\n%s", sys)
 	}
 }
@@ -370,15 +373,15 @@ func TestComputerToolsetLoop(t *testing.T) {
 		`{"stop_reason":"tool_use","content":[
 			{"type":"tool_use","id":"c1","name":"left_click","input":{"coordinate":[500,700]},"toolset_name":"computer","caller":{"type":"direct"}},
 			{"type":"tool_use","id":"c2","name":"type","input":{"text":"hi"},"toolset_name":"computer","caller":{"type":"direct"}},
-			{"type":"tool_use","id":"c3","name":"key","input":{"text":"Return"},"toolset_name":"computer","caller":{"type":"direct"}}]}`,
-		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"s2","name":"screenshot","input":{},"toolset_name":"computer","caller":{"type":"direct"}}]}`,
+			{"type":"tool_use","id":"c3","name":"key","input":{"text":"Return"},"toolset_name":"computer","caller":{"type":"direct"}},
+			{"type":"tool_use","id":"s2","name":"screenshot","input":{},"toolset_name":"computer","caller":{"type":"direct"}}]}`,
 		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Sent hi to Instinct."}]}`)
 	reply, err := b.Handle(context.Background(), "text instinct saying hi")
 	if err != nil || reply != "Sent hi to Instinct." {
 		t.Fatalf("reply=%q err=%v", reply, err)
 	}
-	if len(fc.requests) != 4 {
-		t.Fatalf("claude calls = %d, want 4", len(fc.requests))
+	if len(fc.requests) != 3 {
+		t.Fatalf("claude calls = %d, want 3", len(fc.requests))
 	}
 	second := fc.bodies[1]
 	for _, want := range []string{
@@ -401,8 +404,21 @@ func TestComputerToolsetLoop(t *testing.T) {
 			}
 		}
 	}
-	if clicks != 5 {
-		t.Errorf("computer calls = %d, want 5", clicks)
+	if clicks != 6 { // 5 from Claude + the screenshot sent with the command
+		t.Errorf("computer calls = %d, want 6", clicks)
+	}
+	first := fc.bodies[0]
+	for _, want := range []string{
+		`"system":[{"type":"text","text":"You are a voice assistant`, // static, cacheable
+		`"cache_control":{"type":"ephemeral"}}]`,
+		`{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"/9j/AAAA"}}`,
+	} {
+		if !strings.Contains(first, want) {
+			t.Errorf("first request missing %s", want)
+		}
+	}
+	if strings.Contains(first[:strings.Index(first, `"messages"`)], "Current time") {
+		t.Errorf("per-command context leaked into the cached prefix")
 	}
 }
 
@@ -476,5 +492,53 @@ func TestSilentAfterSuccess(t *testing.T) {
 		`{"stop_reason":"end_turn","content":[{"type":"text","text":"It says build passed."}]}`)
 	if r, _ := look.Handle(ctx, "what does the terminal say"); r != "It says build passed." {
 		t.Errorf("reading the screen is an answer and must be spoken, got %q", r)
+	}
+}
+
+// promptOf is everything Claude was told besides the tools: the static system
+// prompt plus the per-command context in the first user message.
+func promptOf(req brain.Request) string {
+	out := string(req.System)
+	if len(req.Messages) > 0 {
+		for _, b := range req.Messages[0].Content {
+			out += "\n" + b.Text
+		}
+	}
+	return out
+}
+
+func TestActionsOnlyMessageEndsCommand(t *testing.T) {
+	b, fc, _ := setup(t, `{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"open_app","input":{"name":"Terminal"}}]}`)
+	b.Announce = false
+	reply, err := b.Handle(context.Background(), "focus terminal")
+	if err != nil || reply != "" || len(fc.requests) != 1 {
+		t.Errorf("want one call and silence: reply=%q calls=%d err=%v", reply, len(fc.requests), err)
+	}
+}
+
+// Opening an app and typing in the same message would type into whatever
+// was in front before; the input is refused until Claude has looked.
+func TestNoBlindInputAfterAppChange(t *testing.T) {
+	b, fc, hs := setupModel(t, "claude-haiku-5-5",
+		`{"stop_reason":"tool_use","content":[
+			{"type":"tool_use","id":"o","name":"open_app","input":{"name":"TextEdit"}},
+			{"type":"tool_use","id":"k","name":"key","input":{"text":"cmd+n"},"toolset_name":"computer"},
+			{"type":"tool_use","id":"s","name":"screenshot","input":{},"toolset_name":"computer"},
+			{"type":"tool_use","id":"t","name":"type","input":{"text":"hi"},"toolset_name":"computer"}]}`,
+		`{"stop_reason":"end_turn","content":[]}`)
+	b.Handle(context.Background(), "open textedit and type hi")
+	var keys, types int
+	for _, a := range hs.actions() {
+		keys += strings.Count(a, `"action":"key"`)
+		types += strings.Count(a, `"action":"type"`)
+	}
+	if keys != 0 {
+		t.Errorf("cmd+n ran before Claude saw TextEdit")
+	}
+	if types != 1 {
+		t.Errorf("typing after the screenshot should run, got %d", types)
+	}
+	if !strings.Contains(fc.bodies[1], "Not executed: open_app changed the screen") {
+		t.Errorf("refused input needs an explanation:\n%s", fc.bodies[1])
 	}
 }

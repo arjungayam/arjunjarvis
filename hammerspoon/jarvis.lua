@@ -1223,7 +1223,7 @@ function computer.hold_key(input)
 end
 
 function computer.wait(input)
-  local secs = math.max(0, math.min(3, tonumber(input.duration) or 1))
+  local secs = math.max(0, math.min(1.5, tonumber(input.duration) or 1)) -- screenshots already settle
   hs.timer.usleep(math.floor(secs * 1e6))
   return "OK"
 end

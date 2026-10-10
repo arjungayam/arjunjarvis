@@ -40,9 +40,9 @@ var ScreenTools = []Tool{
 var Tools = []Tool{
 	{
 		Name: ReplyTool,
-		Description: "Say one short sentence to the user. Call it IN THE SAME MESSAGE as your action tools, " +
-			"phrased as already done (\"Chrome is on the left monitor.\"). It is spoken as soon as the actions succeed.",
-		InputSchema: schema(`{"type":"object","properties":{"text":{"type":"string","description":"One short plain sentence, no markdown"}},"required":["text"]}`),
+		Description: "Finish the command. Call it IN THE SAME MESSAGE as your last action tools. " +
+			"text is spoken only if it carries an answer, a question or a problem; use \"\" after actions that simply worked.",
+		InputSchema: schema(`{"type":"object","properties":{"text":{"type":"string","description":"One short plain sentence, or \"\" when there is nothing to say"}},"required":["text"]}`),
 	},
 	{
 		Name: "split_screen",

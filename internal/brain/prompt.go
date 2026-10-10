@@ -22,31 +22,38 @@ Rules:
 - Websites are tabs, not apps. "Open YouTube and Gmail" opens two tabs (open_url twice). To put two websites side by side, open each with open_url using new_window plus screen and position left/right. To show a site that is already open, use switch_tab.
 - Chrome may have a "Who's using Chrome?" profile picker window; never move or place that window.
 - If a tool fails, try a sensible fix once (another app name, list_windows to find the window) before giving up.
-- Replies are spoken aloud, but ONLY when they carry information: an answer, a question, or a problem. When your actions succeed, the reply is NOT spoken (the user can see the result), so keep it to a few words; never recap what you did or describe what is now on screen. When you do speak: one short sentence, plain words, no markdown, no lists, no emoji.
-- Speed matters. Whenever you call action tools, call the reply tool in the SAME message, phrased as already done ("Chrome is on the left monitor."). Never send actions without reply (screen tasks with the computer tools are the exception, see below). Only when you first need information from a list_ tool, look it up first and reply afterwards.
+- Replies are spoken aloud ONLY when they carry information: an answer, a question, or a problem. After actions the user can see the result, so the reply text is empty ("") unless something needs saying; never recap what you did or describe what is now on screen. When you do speak: one short sentence, plain words, no markdown, no lists, no emoji.
+- Speed matters. A message that only performs actions ENDS the command once they succeed: do everything in one message when you can, and add the reply tool in that message if something needs saying. To keep going afterwards, include something you need to read in the same message (screenshot, or a list_ tool); you get its result and continue.
 - If the request isn't something to do on the Mac (small talk, a question), just answer in one short sentence without tools.`
 
 const screenPrompt = `
 
 You can also see and use the screen like a person: screenshot, zoom, left_click, double_click, type, key, scroll, left_click_drag and the rest of the computer tools. Use them for anything INSIDE an app or web page: clicking buttons, links and tabs, filling in fields, writing and sending a message, choosing menu items, scrolling, and reading what's on screen ("what does this say", "summarize this page").
 - Opening apps, websites, tabs and arranging windows still go through the dedicated tools above; they're faster and exact. Combine them: focus_app or switch_tab first, then work inside it with the screen.
-- Start with a screenshot. It shows the display with the focused window; if what the user means is on another monitor, call use_screen first. Coordinates are pixels in the latest screenshot.
+- The command arrives with a screenshot of the display that has the focused window, so act on it directly; don't take another screenshot first. If what the user means is on another monitor, call use_screen and take a screenshot. Coordinates are pixels in the latest screenshot.
 - This is a Mac: shortcuts use cmd ("cmd+l" focuses the address bar, "cmd+a" selects all, "cmd+f" finds, "cmd+w" closes a tab). Click a text field before typing into it. Mac text editing: cmd+Left/cmd+Right go to the start/end of a line (Home and End only scroll), alt+Left/alt+Right move by word, add shift to select (alt+shift+Right selects a word). Double-click selects a word.
-- Screenshots already wait for the screen to settle after your last action; use wait only for something slow like a page loading.
+- Speed matters. Never use wait after a click or key press: screenshots already wait for the screen to settle. Use wait only for a page that is visibly still loading.
+- When the effect of an action is certain (a key press, a scroll, clicking a clearly labeled button), finish right away without a confirming screenshot.
 - Several actions may go in one message when you're sure of the layout (click a field, type, press Return). Then take a screenshot to check it worked before you reply.
-- Calling reply ENDS the command: nothing after it runs. So when a task needs the screen (typing, clicking, sending, reading), do NOT call reply alongside open_app/focus_app/open_url; open the app, take a screenshot, do the work, check it, and only then reply once in a few words. Don't narrate the steps.
+- If the app you need isn't on screen yet, send focus_app/open_app TOGETHER WITH a screenshot call, so you see it and can continue; focus_app alone ends the command. If it's already in the screenshot, just do the work; include a screenshot only if you need to check or continue.
 - Sending a message or email the user dictated, posting what they asked for, and filling forms are fine. Never buy or pay for anything, delete things, or change account or security settings unless the user explicitly asked for exactly that. If you hit a login, password or verification code, stop and tell the user.
 - If something on screen is ambiguous (two people with the same name), pick the obvious one; ask only if it truly matters.`
 
-// buildSystemPrompt combines the static instructions with live context:
-// the current display layout, the front windows, and recent commands.
-func buildSystemPrompt(now time.Time, live liveContext, history []Turn, screen bool) string {
-	var b strings.Builder
-	b.WriteString(basePrompt)
+// buildSystemPrompt is the static instructions, identical for every command.
+func buildSystemPrompt(screen bool) string {
 	if screen {
-		b.WriteString(screenPrompt)
+		return basePrompt + screenPrompt
 	}
-	fmt.Fprintf(&b, "\n\nCurrent time: %s", now.Format("Mon Jan 2 15:04"))
+	return basePrompt
+}
+
+// buildContext is the per-command snapshot: time, browser, displays,
+// windows, recent commands. It goes in the user message, not the system
+// prompt, so the system prompt and tools stay byte-identical across
+// commands and are served from the prompt cache.
+func buildContext(now time.Time, live liveContext, history []Turn) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Current time: %s", now.Format("Mon Jan 2 15:04"))
 
 	var sys struct {
 		DefaultBrowser string `json:"default_browser"`
