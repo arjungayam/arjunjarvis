@@ -116,6 +116,7 @@ func run(o options, log *slog.Logger) error {
 
 	b := brain.New(brain.NewClaude(cfg.APIBase, cfg.APIKey), bridge.New(cfg.BridgeURL, token), cfg.Model)
 	b.Log = log
+	b.Announce = cfg.Announce
 	store := state.New(state.Snapshot{WakeWord: true, VoiceReplies: !o.mute})
 	vadCfg := audio.DefaultVADConfig()
 	vadCfg.Hangover = cfg.Silence
@@ -247,6 +248,9 @@ func runText(ctx context.Context, a *assistant.Assistant, cfg config.Config) err
 			reply, err := a.Command(ctx, line)
 			if errors.Is(err, context.Canceled) {
 				return err
+			}
+			if reply == "" {
+				reply = "(done)"
 			}
 			fmt.Println("Jarvis:", reply)
 		}

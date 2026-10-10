@@ -46,6 +46,9 @@ type Brain struct {
 	Screen bool
 	// Effort is output_config.effort for models that take it ("" = omit).
 	Effort string
+	// Announce speaks a confirmation after successful actions too
+	// (JARVIS_ANNOUNCE=true). Off by default: the user sees what happened.
+	Announce bool
 	// NoThinking sends thinking {"type": "disabled"} (Haiku 5.x): replies
 	// come back faster, which matters more here than deliberation.
 	NoThinking bool
@@ -120,6 +123,18 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 	// (which display is being looked at, the last screenshot's geometry).
 	session := fmt.Sprintf("%d", turn.At.UnixNano())
 	var lastReply string
+	// acted: something on the Mac changed. failed: some action errored.
+	// Successful actions are not announced (the user can see them); only
+	// answers, questions and problems are spoken.
+	var acted, failed bool
+	done := func() (string, error) {
+		b.History.Add(turn)
+		if acted && !failed && !b.Announce {
+			b.Log.Debug("silent: actions succeeded", "would_say", turn.Reply)
+			return "", nil
+		}
+		return turn.Reply, nil
+	}
 
 	for step := 0; step < b.MaxSteps; step++ {
 		resp, err := b.LLM.Create(ctx, req)
@@ -143,8 +158,7 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 			if turn.Reply == "" {
 				turn.Reply = "Done."
 			}
-			b.History.Add(turn)
-			return turn.Reply, nil
+			return done()
 		}
 
 		// Run tools sequentially, in the order Claude asked. Window operations
@@ -175,6 +189,7 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 					res = b.runComputer(ctx, blk, session, &turn)
 				}
 				screenFailed = screenFailed || res.IsError
+				acted = acted || !screenImageActions[blk.Name] && blk.Name != "cursor_position"
 				results = append(results, res)
 				allOK = allOK && !res.IsError
 				// Screen actions need a look afterwards to confirm they
@@ -189,6 +204,7 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 			results = append(results, res)
 			allOK = allOK && !res.IsError
 			onlyActions = onlyActions && !readOnlyTools[blk.Name]
+			acted = acted || !readOnlyTools[blk.Name] && blk.Name != UseScreenTool
 		}
 
 		// Fast path: Claude calls the reply tool in the same message as its
@@ -199,13 +215,14 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 		if replied != "" && allOK && onlyActions {
 			b.Log.Debug("fast path: reply sent alongside the actions")
 			turn.Reply = replied
-			b.History.Add(turn)
-			return turn.Reply, nil
+			return done()
 		}
+		failed = failed || !allOK
 		req.Messages = append(req.Messages, Message{Role: "user", Content: results})
 	}
 
 	turn.Reply = "Sorry, I couldn't finish that."
+	failed = true
 	b.History.Add(turn)
 	return turn.Reply, nil
 }

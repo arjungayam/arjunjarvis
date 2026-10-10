@@ -134,6 +134,7 @@ func setup(t *testing.T, responses ...string) (*brain.Brain, *fakeClaude, *fakeH
 	b := brain.New(llm, bridge.New(hsSrv.URL, "tok"), "test-model")
 	b.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	b.Now = func() time.Time { return time.Date(2026, 10, 9, 9, 30, 0, 0, time.UTC) }
+	b.Announce = true // most tests check the sentence; TestSilentAfterSuccess covers the default
 	return b, fc, hs
 }
 
@@ -335,7 +336,7 @@ func setupModel(t *testing.T, model string, responses ...string) (*brain.Brain, 
 	t.Helper()
 	b, fc, hs := setup(t, responses...)
 	nb := brain.New(b.LLM, b.Exec, model)
-	nb.Log, nb.Now = b.Log, b.Now
+	nb.Log, nb.Now, nb.Announce = b.Log, b.Now, b.Announce
 	return nb, fc, hs
 }
 
@@ -445,5 +446,35 @@ func TestUseScreenGetsSession(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("use_screen not forwarded with a session: %v", hs.actions())
+	}
+}
+
+// By default a command whose actions all worked is not announced; answers,
+// questions and failures still are.
+func TestSilentAfterSuccess(t *testing.T) {
+	quiet := func(responses ...string) *brain.Brain {
+		b, _, _ := setupModel(t, "claude-haiku-5-5", responses...)
+		b.Announce = false
+		return b
+	}
+	ctx := context.Background()
+
+	if r, _ := quiet(openChromeWithReply).Handle(ctx, "open chrome"); r != "" {
+		t.Errorf("successful action was announced: %q", r)
+	}
+	if r, _ := quiet(doneText).Handle(ctx, "what time is it"); r == "" {
+		t.Errorf("an answer with no actions must be spoken")
+	}
+	failed := quiet(
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t","name":"quit_app","input":{"name":"Spotfy"}}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"Spotify isn't running."}]}`)
+	if r, _ := failed.Handle(ctx, "quit spotfy"); r != "Spotify isn't running." {
+		t.Errorf("a failure must be spoken, got %q", r)
+	}
+	look := quiet(
+		`{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"s","name":"screenshot","input":{},"toolset_name":"computer"}]}`,
+		`{"stop_reason":"end_turn","content":[{"type":"text","text":"It says build passed."}]}`)
+	if r, _ := look.Handle(ctx, "what does the terminal say"); r != "It says build passed." {
+		t.Errorf("reading the screen is an answer and must be spoken, got %q", r)
 	}
 }

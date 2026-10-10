@@ -40,6 +40,7 @@ type Config struct {
 	Silence  time.Duration // JARVIS_SILENCE, pause that ends an utterance
 	WakeWord string        // JARVIS_WAKE_WORD: "hey" (start of sentence) or a name like "jarvis" (anywhere)
 	BargeIn  bool          // JARVIS_BARGE_IN: talking over a reply stops it
+	Announce bool          // JARVIS_ANNOUNCE: also speak a confirmation after successful actions
 	AEC      bool          // JARVIS_AEC: echo-cancelled audio (macOS voice processing) so barge-in hears the user
 	Vocab    []string      // JARVIS_VOCAB: extra words to bias recognition toward (comma separated)
 }
@@ -85,6 +86,7 @@ func Load(envFile string) (Config, error) {
 		WakeWord:      get("JARVIS_WAKE_WORD", "hey"),
 		BargeIn:       get("JARVIS_BARGE_IN", "true") == "true",
 		AEC:           get("JARVIS_AEC", "true") == "true",
+		Announce:      get("JARVIS_ANNOUNCE", "false") == "true",
 		Vocab:         splitList(get("JARVIS_VOCAB", "")),
 		WhisperBin:    expandHome(get("WHISPER_SERVER_BIN", "whisper-server"), home),
 		WhisperModel:  expandHome(get("WHISPER_MODEL", ""), home),

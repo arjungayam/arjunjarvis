@@ -91,6 +91,7 @@ Values in `.env` take precedence over the environment, so a globally exported `A
 | `KOKORO_DIR` | `~/models/kokoro/kokoro-multi-lang-v1_0` | |
 | `JARVIS_WAKE_WORD` | `hey` | `hey` counts only at the start of a sentence; a name such as `jarvis` counts anywhere |
 | `JARVIS_SILENCE` | `600ms` | Pause that ends an utterance. Shorter is snappier; too short cuts you off |
+| `JARVIS_ANNOUNCE` | `false` | Speak a confirmation after actions that worked. Off: it only talks to answer, ask, or report a problem |
 | `JARVIS_BARGE_IN` | `true` | Talking over a reply stops it |
 | `JARVIS_VOCAB` | empty | Extra words for speech recognition, comma separated (your open apps and browser are added automatically) |
 | `WHISPER_SERVER_BIN` | `whisper-server` | Path to the binary if it isn't on `$PATH` |
