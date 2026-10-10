@@ -35,5 +35,12 @@ Needs a Mac with Apple Silicon (M1 or newer) and macOS 14 or later.
 TXT
 
 rm -f build/Jarvis.dmg
-hdiutil create -volname Jarvis -srcfolder "$stage" -fs HFS+ -format UDZO -ov build/Jarvis.dmg >/dev/null
+if ! hdiutil create -volname Jarvis -srcfolder "$stage" -fs HFS+ -format UDZO -ov build/Jarvis.dmg >/dev/null; then
+  # `hdiutil create` sometimes fails with "Resource busy" (seen while the
+  # app was running); building a hybrid image and compressing it works.
+  raw="$(mktemp -u).dmg"
+  hdiutil makehybrid -hfs -hfs-volume-name Jarvis -o "$raw" "$stage" >/dev/null
+  hdiutil convert "$raw" -format UDZO -o build/Jarvis.dmg -ov >/dev/null
+  rm -f "$raw"
+fi
 du -h build/Jarvis.dmg
