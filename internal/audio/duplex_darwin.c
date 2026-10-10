@@ -17,7 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern void goDuplexMic(uintptr_t handle, int16_t *samples, int n);
 
 typedef struct {
 	float *data;
@@ -34,6 +33,14 @@ static _Atomic(clip *) current;
 static clip *retired; // previous clip; freed on the next play (render is long done with it)
 static _Atomic float level;
 
+// Mic ring buffer, single producer (the IO thread) and single consumer (a Go
+// goroutine polling duplex_read_mic). The IO thread must never call into Go:
+// it also renders the speaker, so any pause there is a gap in the voice.
+#define MIC_RING (1 << 17) // samples, ~5 s at 24 kHz; power of two
+static int16_t mic_ring[MIC_RING];
+static _Atomic uint64_t mic_w, mic_r;
+static _Atomic uint64_t mic_overflow;
+
 static OSStatus on_input(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
                          UInt32 bus, UInt32 frames, AudioBufferList *unused) {
 	if (frames > mic_cap) return kAudio_ParamError;
@@ -44,7 +51,14 @@ static OSStatus on_input(void *ref, AudioUnitRenderActionFlags *flags, const Aud
 	abl.mBuffers[0].mData = mic_buf;
 	OSStatus st = AudioUnitRender(unit, flags, ts, 1, frames, &abl);
 	if (st != noErr) return st;
-	goDuplexMic(go_handle, mic_buf, (int)frames);
+	uint64_t w = atomic_load_explicit(&mic_w, memory_order_relaxed);
+	uint64_t r = atomic_load_explicit(&mic_r, memory_order_acquire);
+	if (w - r + frames > MIC_RING) {
+		atomic_fetch_add(&mic_overflow, frames);
+		return noErr; // consumer stalled: drop this chunk
+	}
+	for (UInt32 i = 0; i < frames; i++) mic_ring[(w + i) & (MIC_RING - 1)] = mic_buf[i];
+	atomic_store_explicit(&mic_w, w + frames, memory_order_release);
 	return noErr;
 }
 
@@ -52,6 +66,7 @@ static OSStatus on_render(void *ref, AudioUnitRenderActionFlags *flags, const Au
                           UInt32 bus, UInt32 frames, AudioBufferList *io) {
 	float *out = (float *)io->mBuffers[0].mData;
 	memset(out, 0, frames * sizeof(float));
+
 	clip *c = atomic_load(&current);
 	if (!c) return noErr;
 	int pos = atomic_load(&c->pos);
@@ -105,6 +120,9 @@ int duplex_start(double rate, uintptr_t handle, const char **stage) {
 	OSStatus st = noErr;
 	*stage = "";
 	go_handle = handle;
+	atomic_store(&mic_w, 0);
+	atomic_store(&mic_r, 0);
+
 
 	AudioComponentDescription desc = {
 	    .componentType = kAudioUnitType_Output,
@@ -154,6 +172,11 @@ int duplex_start(double rate, uintptr_t handle, const char **stage) {
 	UInt32 agcOn = 0;
 	AudioUnitSetProperty(unit, kAUVoiceIOProperty_VoiceProcessingEnableAGC, kAudioUnitScope_Global, 1, &agcOn,
 	                     sizeof agcOn);
+
+	if (getenv("JARVIS_VPIO_BYPASS")) { // diagnostics: raw mic through the same unit
+		UInt32 b = 1;
+		AudioUnitSetProperty(unit, kAUVoiceIOProperty_BypassVoiceProcessing, kAudioUnitScope_Global, 0, &b, sizeof b);
+	}
 
 	UInt32 maxFrames = 4096, sz = sizeof maxFrames;
 	AudioUnitGetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &maxFrames, &sz);
@@ -216,5 +239,17 @@ int duplex_remaining(void) {
 	int r = c->n - atomic_load(&c->pos);
 	return r > 0 ? r : 0;
 }
+
+int duplex_read_mic(int16_t *dst, int max) {
+	uint64_t r = atomic_load_explicit(&mic_r, memory_order_relaxed);
+	uint64_t w = atomic_load_explicit(&mic_w, memory_order_acquire);
+	int n = (int)(w - r);
+	if (n > max) n = max;
+	for (int i = 0; i < n; i++) dst[i] = mic_ring[(r + i) & (MIC_RING - 1)];
+	atomic_store_explicit(&mic_r, r + n, memory_order_release);
+	return n;
+}
+
+unsigned long long duplex_mic_overflow(void) { return atomic_load(&mic_overflow); }
 
 float duplex_take_level(void) { return atomic_exchange(&level, 0.0f); }

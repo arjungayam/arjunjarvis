@@ -17,5 +17,9 @@ void duplex_flush(void);
 int duplex_remaining(void);
 // Peak chunk RMS (float scale) rendered since the last call; resets it.
 float duplex_take_level(void);
+// Copies up to max mic samples (at the unit rate) into dst; returns the count.
+int duplex_read_mic(int16_t *dst, int max);
+// Mic samples dropped because nobody read them in time.
+unsigned long long duplex_mic_overflow(void);
 
 #endif

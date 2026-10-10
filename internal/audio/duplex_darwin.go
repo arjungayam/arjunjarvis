@@ -28,9 +28,7 @@ type Duplex struct {
 	SampleRate int // mic frames are delivered at this rate (16 kHz for whisper)
 	FrameSize  int
 
-	frames  chan<- []int16 // set by Run; the audio thread sends into it
-	down    *downsampler   // audio-thread only: UnitRate -> SampleRate
-	pending []int16        // audio-thread only
+	down    *downsampler // used only by Run's goroutine: UnitRate -> SampleRate
 	dropped atomic.Uint64
 	handle  cgo.Handle
 
@@ -70,53 +68,46 @@ func (d *Duplex) Close() {
 	duplexRunning.Store(false)
 }
 
-// Dropped is how many mic frames were discarded because the consumer fell behind.
-func (d *Duplex) Dropped() uint64 { return d.dropped.Load() }
+// Dropped is how many mic frames were discarded because the consumer fell
+// behind (including whole chunks the ring buffer had no room for).
+func (d *Duplex) Dropped() uint64 {
+	return d.dropped.Load() + uint64(C.duplex_mic_overflow())/uint64(max(d.FrameSize, 1))
+}
 
 // Run streams mic frames into out until ctx is cancelled, then closes out.
-// Same contract as Mic.Run: the audio thread does a non-blocking send of
-// fixed-size frames and counts drops.
+// Same contract as Mic.Run (fixed-size frames, non-blocking send, drops
+// counted), but the audio thread never calls into Go: it writes a C ring
+// buffer that this goroutine drains every 10 ms. The same thread renders the
+// speaker, so a Go pause (GC, scheduling) inside its callback was an audible
+// gap in the voice.
 func (d *Duplex) Run(ctx context.Context, out chan<- []int16) error {
-	setFrames(d, out)
-	<-ctx.Done()
-	// Detach under the lock first, so the audio thread can't send on a
-	// closed channel.
-	setFrames(d, nil)
-	close(out)
-	return nil
-}
-
-// framesMu guards d.frames between Run (any goroutine) and the audio thread.
-// The audio thread only TryLocks it, so it never blocks.
-var framesMu sync.Mutex
-
-func setFrames(d *Duplex, ch chan<- []int16) {
-	framesMu.Lock()
-	d.frames = ch
-	framesMu.Unlock()
-}
-
-//export goDuplexMic
-func goDuplexMic(h C.uintptr_t, samples *C.int16_t, n C.int) {
-	d := cgo.Handle(h).Value().(*Duplex)
-	if !framesMu.TryLock() {
-		return
-	}
-	defer framesMu.Unlock()
-	if d.frames == nil {
-		d.pending = d.pending[:0]
-		return
-	}
-	in := unsafe.Slice((*int16)(unsafe.Pointer(samples)), int(n))
-	d.pending = d.down.process(in, d.pending)
-	for len(d.pending) >= d.FrameSize {
-		frame := make([]int16, d.FrameSize)
-		copy(frame, d.pending)
-		d.pending = append(d.pending[:0], d.pending[d.FrameSize:]...)
+	defer close(out)
+	buf := make([]int16, 1<<15)
+	var pending []int16
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
 		select {
-		case d.frames <- frame:
-		default:
-			d.dropped.Add(1)
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+		}
+		for {
+			n := int(C.duplex_read_mic((*C.int16_t)(unsafe.Pointer(&buf[0])), C.int(len(buf))))
+			if n == 0 {
+				break
+			}
+			pending = d.down.process(buf[:n], pending)
+		}
+		for len(pending) >= d.FrameSize {
+			frame := make([]int16, d.FrameSize)
+			copy(frame, pending)
+			pending = append(pending[:0], pending[d.FrameSize:]...)
+			select {
+			case out <- frame:
+			default:
+				d.dropped.Add(1)
+			}
 		}
 	}
 }

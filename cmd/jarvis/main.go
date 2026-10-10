@@ -186,9 +186,11 @@ func runVoice(ctx context.Context, a *assistant.Assistant, exec brain.Executor, 
 			defer d.Close()
 			source = d
 			a.AEC = true
-			if k, ok := a.Speaker.(*speech.Kokoro); ok {
-				k.Player = d.Play
-			}
+			// Replies still play through the ordinary output device
+			// (audio.Play), not through the unit: macOS cancels everything
+			// the Mac plays from the mic, not only the unit's own output
+			// (measured: residual echo 6 vs 43 RMS through the unit), and
+			// the unit's output path made the voice break up.
 			log.Info("echo cancellation on")
 		}
 	}

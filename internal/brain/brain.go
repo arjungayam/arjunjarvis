@@ -127,7 +127,8 @@ func (b *Brain) Handle(ctx context.Context, command string) (string, error) {
 			return "", fmt.Errorf("claude: %w", err)
 		}
 		b.Log.Debug("claude", "step", step, "stop", resp.StopReason,
-			"in", resp.Usage.InputTokens, "out", resp.Usage.OutputTokens)
+			"in", resp.Usage.InputTokens, "out", resp.Usage.OutputTokens,
+			"cache_write", resp.Usage.CacheCreationInputTokens, "cache_read", resp.Usage.CacheReadInputTokens)
 
 		// The assistant turn must be echoed back verbatim (including tool_use
 		// blocks) so the tool_result blocks we send next have something to
