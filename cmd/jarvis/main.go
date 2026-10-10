@@ -47,6 +47,9 @@ type options struct {
 	settings                    string
 }
 
+// version is set by scripts/build-app.sh (-X main.version=...).
+var version = "dev"
+
 // restart is set when settings changed: main re-executes itself once run
 // has shut everything down (whisper-server, audio), so new settings apply.
 var restart atomic.Bool
@@ -86,6 +89,7 @@ func main() {
 	}
 	log := slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
+	log.Info("Jarvis starting", "version", version)
 
 	err := run(o, log)
 	if restart.Load() {
@@ -446,5 +450,8 @@ func vocabularyPrompt(ctx context.Context, exec brain.Executor, extra []string) 
 // launchAtLoginHooks connects the settings window's toggle to setup's
 // LaunchAgent helpers.
 func launchAtLoginHooks() (func() bool, func(bool) error) {
-	return func() bool { return false }, func(bool) error { return errors.New("available in Jarvis.app") }
+	if !setup.InApp() {
+		return func() bool { return false }, func(bool) error { return errors.New("available in Jarvis.app") }
+	}
+	return setup.LaunchAtLogin, setup.SetLaunchAtLogin
 }

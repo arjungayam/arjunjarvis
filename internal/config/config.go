@@ -84,9 +84,15 @@ func Load(envFile string) (Config, error) {
 			vals["ANTHROPIC_API_KEY"] = key
 		}
 	}
+	inApp := setup.InApp()
 	get := func(key, def string) string {
 		if v := vals[key]; v != "" {
 			return v
+		}
+		// The app takes its key from the keychain only: a globally exported
+		// ANTHROPIC_API_KEY belongs to some other tool (and may have no credit).
+		if inApp && key == "ANTHROPIC_API_KEY" {
+			return def
 		}
 		if v := os.Getenv(key); v != "" {
 			return v
