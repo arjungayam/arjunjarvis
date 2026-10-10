@@ -172,8 +172,28 @@ func runVoice(ctx context.Context, a *assistant.Assistant, exec brain.Executor, 
 			log.Warn("still waiting for the microphone; grant your terminal Microphone access in System Settings > Privacy & Security")
 		},
 	}
+	var source interface {
+		Run(context.Context, chan<- []int16) error
+		Dropped() uint64
+	} = mic
 
-	g.Go(func() error { return mic.Run(gctx, frames) })
+	// Echo cancellation: one voice-processing unit records the mic and plays
+	// the replies, so the mic doesn't hear them and the user can interrupt.
+	if cfg.AEC {
+		if d, err := audio.StartDuplex(vadCfg.SampleRate, vadCfg.FrameSize); err != nil {
+			log.Warn("echo cancellation unavailable, using the plain mic", "err", err)
+		} else {
+			defer d.Close()
+			source = d
+			a.AEC = true
+			if k, ok := a.Speaker.(*speech.Kokoro); ok {
+				k.Player = d.Play
+			}
+			log.Info("echo cancellation on")
+		}
+	}
+
+	g.Go(func() error { return source.Run(gctx, frames) })
 	g.Go(func() error { return a.Segment(gctx, frames, audio.NewVAD(vadCfg), utterances) })
 	g.Go(func() error { return a.Run(gctx, utterances) })
 	g.Go(func() error {
@@ -187,7 +207,7 @@ func runVoice(ctx context.Context, a *assistant.Assistant, exec brain.Executor, 
 
 	log.Info(fmt.Sprintf("listening; say \"%s, ...\"", a.Wake.Word), "model", cfg.Model, "voice", cfg.Voice)
 	err = g.Wait()
-	if d := mic.Dropped(); d > 0 {
+	if d := source.Dropped(); d > 0 {
 		log.Warn("dropped mic frames", "count", d)
 	}
 	if err == nil {

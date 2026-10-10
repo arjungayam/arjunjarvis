@@ -2,6 +2,7 @@ package audio
 
 import (
 	"math"
+	"sort"
 	"sync/atomic"
 )
 
@@ -38,49 +39,57 @@ func (m *Meter) Reset() {
 }
 
 // BargeIn decides, frame by frame while the assistant is speaking, whether
-// the user is talking over it. The mic hears the assistant's own voice
-// through the speakers, so plain energy detection would interrupt itself.
+// the user is talking over it. The mic may hear the assistant's own voice
+// through the speakers, so plain energy detection could interrupt itself.
 // Instead it learns the echo gain (mic level / playback level) during the
 // first moments of each reply, and only fires when the mic is well above the
 // echo it expects, for several frames in a row.
 //
+// With echo cancellation (Duplex) the learned gain is tiny and the detector
+// reduces to "the mic is above the speech threshold"; without it, the gain
+// does the work.
+//
 // Like VAD it is a pure state machine owned by one goroutine.
 type BargeIn struct {
 	Threshold  float64 // the VAD's speech threshold (int16 RMS)
+	Floor      float64 // multiple of Threshold the mic must exceed (2 without AEC, 1 with)
 	Margin     float64 // how far above the expected echo counts as the user (e.g. 2.5x)
-	Frames     int     // consecutive loud frames required (5 x 30ms = 150ms)
+	Frames     int     // consecutive loud frames required (4 x 30ms = 120ms)
 	LearnFrame int     // audible playback frames used to learn the echo gain
 
-	gain    float64
-	learned int
-	loud    int
+	ratios []float64
+	gain   float64
+	loud   int
 }
 
-// NewBargeIn returns a detector with defaults tuned for laptop speakers.
+// NewBargeIn returns a detector with defaults tuned for laptop speakers
+// without echo cancellation.
 func NewBargeIn(threshold float64) *BargeIn {
-	return &BargeIn{Threshold: threshold, Margin: 2.5, Frames: 5, LearnFrame: 15}
+	return &BargeIn{Threshold: threshold, Floor: 2, Margin: 2.5, Frames: 4, LearnFrame: 15}
 }
 
 // Reset starts a new reply: the echo gain is re-learned because volume and
 // output device may have changed.
 func (b *BargeIn) Reset() {
-	b.gain, b.learned, b.loud = 0, 0, 0
+	b.ratios, b.gain, b.loud = b.ratios[:0], 0, 0
 }
 
 // Process takes the mic RMS of one frame and the current playback level and
 // reports whether the user is talking over the assistant.
 func (b *BargeIn) Process(mic, playback float64) bool {
 	const audible = 50.0
-	if playback > audible && b.learned < b.LearnFrame {
-		// Use the max ratio seen: overestimating the echo only makes
-		// interrupting slightly harder, underestimating makes it cut
-		// itself off.
-		b.gain = math.Max(b.gain, mic/playback)
-		b.learned++
+	if playback > audible && len(b.ratios) < b.LearnFrame {
+		// The gain is the 75th percentile of the observed ratios, not the
+		// max: one loud moment during learning (the user already talking, a
+		// door) must not make the rest of the reply uninterruptible, while
+		// the percentile still leaves headroom over typical echo.
+		b.ratios = append(b.ratios, mic/playback)
+		sorted := append([]float64(nil), b.ratios...)
+		sort.Float64s(sorted)
+		b.gain = sorted[(len(sorted)-1)*3/4]
 		return false
 	}
-	floor := b.Threshold * 2 // stricter than normal speech detection
-	if mic > math.Max(floor, b.gain*playback*b.Margin) {
+	if mic > math.Max(b.Threshold*b.Floor, b.gain*playback*b.Margin) {
 		b.loud++
 	} else {
 		b.loud = 0

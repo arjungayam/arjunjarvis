@@ -63,6 +63,9 @@ func (a *Assistant) Segment(ctx context.Context, frames <-chan []int16, vad *aud
 				speaking = true
 				if barge == nil {
 					barge = audio.NewBargeIn(vad.Threshold())
+					if a.AEC {
+						barge.Floor = 1
+					}
 				}
 				barge.Threshold = vad.Threshold()
 				barge.Reset()
